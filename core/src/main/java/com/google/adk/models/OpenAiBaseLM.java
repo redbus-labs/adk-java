@@ -127,9 +127,9 @@ public class OpenAiBaseLM extends BaseLlm {
 
                       cfg.temperature().ifPresent(t -> payload.addProperty("temperature", t));
                       cfg.topP().ifPresent(p -> payload.addProperty("top_p", p));
-                      //System.out.println(maxTokens);
+                      // System.out.println(maxTokens);
                       maxTokens = cfg.maxOutputTokens().filter(m -> m > 0).orElse(2048);
-                     // System.out.println(maxTokens);
+                      // System.out.println(maxTokens);
                       payload.addProperty("max_tokens", maxTokens);
                     });
 

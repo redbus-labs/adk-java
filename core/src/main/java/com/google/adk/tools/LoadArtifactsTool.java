@@ -59,6 +59,17 @@ import java.util.Optional;
  */
 public final class LoadArtifactsTool extends BaseTool {
   public static final LoadArtifactsTool INSTANCE = new LoadArtifactsTool();
+  public static final String STATUS_SUCCESS = AttachmentAwareLoadArtifactsTool.STATUS_SUCCESS;
+  public static final String STATUS_NOT_FOUND = AttachmentAwareLoadArtifactsTool.STATUS_NOT_FOUND;
+  public static final String STATUS_LOAD_FAILED =
+      AttachmentAwareLoadArtifactsTool.STATUS_LOAD_FAILED;
+  public static final String STATUS_UNSUPPORTED_FORMAT =
+      AttachmentAwareLoadArtifactsTool.STATUS_UNSUPPORTED_FORMAT;
+  public static final String STATUS_LOAD_SKIPPED =
+      AttachmentAwareLoadArtifactsTool.STATUS_LOAD_SKIPPED;
+  public static final String STATUS_POLICY_VIOLATION =
+      AttachmentAwareLoadArtifactsTool.STATUS_POLICY_VIOLATION;
+  private final AttachmentAwareLoadArtifactsTool attachmentAwareTool;
   private static final ImmutableList<String> GEMINI_SUPPORTED_INLINE_MIME_PREFIXES =
       ImmutableList.of("image/", "audio/", "video/");
   private static final ImmutableSet<String> GEMINI_SUPPORTED_INLINE_MIME_TYPES =
@@ -68,10 +79,35 @@ public final class LoadArtifactsTool extends BaseTool {
 
   public LoadArtifactsTool() {
     super("load_artifacts", "Loads the artifacts and adds them to the session.");
+    this.attachmentAwareTool = null;
+  }
+
+  /** Creates the attachment-aware variant with trusted application-supplied context. */
+  public LoadArtifactsTool(
+      com.google.adk.attachments.adk.ArtifactLoadContextProvider contextProvider) {
+    this(
+        contextProvider,
+        "Call load_artifacts only when the current application policy requires "
+            + "the file bytes. Do not invent details when loading fails.");
+  }
+
+  /** Creates the attachment-aware variant with application-specific policy instructions. */
+  public LoadArtifactsTool(
+      com.google.adk.attachments.adk.ArtifactLoadContextProvider contextProvider,
+      String policyInstructions) {
+    super(
+        "load_artifacts",
+        "Loads stored artifacts into the current request so the parent model can analyze them. "
+            + "Load-only; it does not call another model.");
+    this.attachmentAwareTool =
+        new AttachmentAwareLoadArtifactsTool(contextProvider, policyInstructions);
   }
 
   @Override
   public Optional<FunctionDeclaration> declaration() {
+    if (attachmentAwareTool != null) {
+      return attachmentAwareTool.declaration();
+    }
     return Optional.of(
         FunctionDeclaration.builder()
             .name(this.name())
@@ -92,6 +128,9 @@ public final class LoadArtifactsTool extends BaseTool {
 
   @Override
   public Single<Map<String, Object>> runAsync(Map<String, Object> args, ToolContext toolContext) {
+    if (attachmentAwareTool != null) {
+      return attachmentAwareTool.runAsync(args, toolContext);
+    }
     @SuppressWarnings("unchecked")
     List<String> artifactNames =
         (List<String>) args.getOrDefault("artifact_names", ImmutableList.of());
@@ -101,6 +140,9 @@ public final class LoadArtifactsTool extends BaseTool {
   @Override
   public Completable processLlmRequest(
       LlmRequest.Builder llmRequestBuilder, ToolContext toolContext) {
+    if (attachmentAwareTool != null) {
+      return attachmentAwareTool.processLlmRequest(llmRequestBuilder, toolContext);
+    }
     return super.processLlmRequest(llmRequestBuilder, toolContext)
         .andThen(appendArtifactsToLlmRequest(llmRequestBuilder, toolContext));
   }
