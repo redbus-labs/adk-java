@@ -147,12 +147,26 @@ public final class BedrockBaseLMTest {
             tools);
 
     assertThat(request.modelId()).isEqualTo("model-id");
+    assertThat(request.additionalModelRequestFields()).isNull();
     assertThat(request.messages()).hasSize(3);
     assertThat(request.messages().get(1).content().get(0).toolUse().name()).isEqualTo("search");
     assertThat(request.messages().get(2).content().get(0).toolResult().toolUseId())
         .isEqualTo("tool-1");
     assertThat(request.toolConfig().tools()).hasSize(1);
     assertThat(request.system().get(0).text()).isEqualTo("system");
+  }
+
+  @Test
+  public void buildSdkConverseRequest_setsLowEffortForLuna() {
+    ConverseRequest request =
+        BedrockBaseLM.buildSdkConverseRequest(
+            "global.openai.gpt-5.6-luna", new JSONArray(), new JSONArray(), null);
+
+    assertThat(request.additionalModelRequestFields())
+        .isEqualTo(
+            Document.fromMap(
+                Map.of(
+                    "reasoning", Document.fromMap(Map.of("effort", Document.fromString("low"))))));
   }
 
   @Test
@@ -206,6 +220,15 @@ public final class BedrockBaseLMTest {
           @Override
           public CompletableFuture<Void> converseStream(
               ConverseStreamRequest request, ConverseStreamResponseHandler handler) {
+            assertThat(
+                    request
+                        .additionalModelRequestFields()
+                        .asMap()
+                        .get("reasoning")
+                        .asMap()
+                        .get("effort")
+                        .asString())
+                .isEqualTo("low");
             List<ConverseStreamOutput> events =
                 List.of(
                     DefaultContentBlockDelta.builder()
@@ -269,7 +292,7 @@ public final class BedrockBaseLMTest {
           public void close() {}
         };
     BedrockBaseLM model =
-        new BedrockBaseLM("model-id") {
+        new BedrockBaseLM("global.openai.gpt-5.6-luna") {
           @Override
           BedrockRuntimeAsyncClient createBedrockRuntimeAsyncClient() {
             return client;
@@ -279,7 +302,7 @@ public final class BedrockBaseLMTest {
     List<LlmResponse> responses =
         model
             .createAwsSdkStreamingResponse(
-                "model-id",
+                "global.openai.gpt-5.6-luna",
                 new JSONArray(),
                 new JSONArray()
                     .put(

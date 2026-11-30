@@ -29,6 +29,7 @@ import com.google.adk.models.failover.SessionRoutingStore.Assignment;
 import com.google.adk.models.failover.SessionRoutingStore.SessionRoutingKey;
 import com.google.common.base.Suppliers;
 import com.google.genai.types.Content;
+import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -73,10 +74,18 @@ public class FailoverLlm extends BaseLlm {
 
   private static final Logger logger = LoggerFactory.getLogger(FailoverLlm.class);
 
-  private final List<Supplier<BaseLlm>> chain;
+  /** The application chooses a chain; failover never switches between chains. */
+  public enum Chain {
+    CONTROL,
+    EXPERIMENT
+  }
+
+  private final List<FailoverModel> control;
+  private final List<FailoverModel> experiment;
   private final FailoverConfig config;
   private final String routingAgentName;
   private final Supplier<String> routingChainId;
+  private final Supplier<String> experimentRoutingChainId;
 
   private record SessionRoute(SessionRoutingKey key, Assignment assignment) {}
 
@@ -116,30 +125,62 @@ public class FailoverLlm extends BaseLlm {
       FailoverConfig config,
       String routingAgentName,
       String routingChainId) {
-    super(primaryModelName(chain));
+    this(toEntries(chain), List.of(), config, routingAgentName, routingChainId, null);
+  }
+
+  /** Creates two independent chains. The application supplies the selection on each call. */
+  public FailoverLlm(
+      List<FailoverModel> control,
+      List<FailoverModel> experiment,
+      FailoverConfig config,
+      String routingAgentName,
+      String controlChainId,
+      String experimentChainId) {
+    super(primaryEntryName(control));
     if (routingAgentName != null && routingAgentName.isBlank()) {
       throw new IllegalArgumentException("Routing agent name must not be blank");
     }
     this.routingAgentName = routingAgentName;
-    List<Supplier<BaseLlm>> memoized = new ArrayList<>(chain.size());
-    for (Supplier<BaseLlm> supplier : chain) {
-      memoized.add(Suppliers.memoize(supplier::get)::get);
-    }
-    this.chain = memoized;
+    this.control = List.copyOf(control);
+    this.experiment = List.copyOf(experiment);
     this.config = config == null ? FailoverConfig.defaults() : config;
-    this.routingChainId =
-        routingChainId == null
-            ? Suppliers.memoize(
-                    () -> {
-                      List<String> specs = new ArrayList<>();
-                      for (int index = 0; index < this.chain.size(); index++) {
-                        BaseLlm candidate = resolve(index);
-                        specs.add(candidate.getClass().getName() + ":" + candidate.model());
-                      }
-                      return SessionRoutingStore.chainId(specs);
-                    })
-                ::get
-            : () -> routingChainId;
+    this.routingChainId = chainIdentity(this.control, controlChainId);
+    this.experimentRoutingChainId = chainIdentity(this.experiment, experimentChainId);
+  }
+
+  private static Supplier<String> chainIdentity(List<FailoverModel> entries, String identity) {
+    return identity != null
+        ? () -> identity
+        : Suppliers.memoize(
+                () ->
+                    SessionRoutingStore.chainId(
+                        entries.stream()
+                            .map(
+                                entry -> {
+                                  BaseLlm candidate = entry.model();
+                                  return candidate.getClass().getName() + ":" + candidate.model();
+                                })
+                            .toList()))
+            ::get;
+  }
+
+  /** Creates one chain without losing lazy model construction. */
+  public static FailoverLlm fromEntries(
+      List<FailoverModel> entries, FailoverConfig config, String agentName, String chainId) {
+    return new FailoverLlm(entries, List.of(), config, agentName, chainId, null);
+  }
+
+  public static FailoverLlm fromChains(
+      List<FailoverModel> control,
+      List<FailoverModel> experiment,
+      FailoverConfig config,
+      String agentName,
+      String controlChainId,
+      String experimentChainId) {
+    if (experiment.isEmpty())
+      throw new IllegalArgumentException("Experiment chain must not be empty");
+    return new FailoverLlm(
+        control, experiment, config, agentName, controlChainId, experimentChainId);
   }
 
   public static Builder builder() {
@@ -154,26 +195,41 @@ public class FailoverLlm extends BaseLlm {
   @Override
   public Flowable<LlmResponse> generateContent(
       LlmRequest llmRequest, boolean stream, InvocationContext context) {
+    return generateContent(llmRequest, stream, context, Chain.CONTROL);
+  }
+
+  /** Executes exactly the chain selected by the application for this call. */
+  public Flowable<LlmResponse> generateContent(
+      LlmRequest llmRequest, boolean stream, InvocationContext context, Chain selection) {
+    Objects.requireNonNull(selection, "selection");
+    List<FailoverModel> selectedChain = selection == Chain.CONTROL ? control : experiment;
     return Flowable.defer(
         () -> {
-          if (chain.size() == 1) return attempt(0, llmRequest, stream, context, null);
-          SessionRoutingKey key = routingKey(context);
-          if (key == null) return attempt(0, llmRequest, stream, context, null);
-          Assignment assignment = sessionOffset(key);
+          if (selectedChain.isEmpty()) {
+            return Flowable.error(
+                new IllegalStateException("No models configured for " + selection));
+          }
+          if (selectedChain.size() == 1)
+            return attempt(selectedChain, 0, llmRequest, stream, context, null);
+          SessionRoutingKey key = routingKey(context, selection);
+          if (key == null) return attempt(selectedChain, 0, llmRequest, stream, context, null);
+          Assignment assignment =
+              config
+                  .sessionRoutingStore()
+                  .getOrAssign(
+                      key,
+                      () ->
+                          config
+                              .circuitBreaker()
+                              .map(b -> b.isHealthy(safeModelName(selectedChain, 0)))
+                              .orElse(true));
           SessionRoute route = new SessionRoute(key, assignment);
-          return attemptModel(assignment.offset(), llmRequest, stream, context, true, route);
+          return attemptModel(
+              selectedChain, assignment.offset(), llmRequest, stream, context, true, route);
         });
   }
 
-  private Assignment sessionOffset(SessionRoutingKey key) {
-    return config
-        .sessionRoutingStore()
-        .getOrAssign(
-            key,
-            () -> config.circuitBreaker().map(b -> b.isHealthy(safeModelName(0))).orElse(true));
-  }
-
-  private SessionRoutingKey routingKey(InvocationContext context) {
+  private SessionRoutingKey routingKey(InvocationContext context, Chain selection) {
     String sessionId = routingSessionId(context);
     if (sessionId == null) return null;
     String agentName =
@@ -181,11 +237,13 @@ public class FailoverLlm extends BaseLlm {
             ? routingAgentName
             : context.agent() == null ? null : context.agent().name();
     if (agentName == null || agentName.isBlank()) return null;
+    String chainId =
+        selection == Chain.CONTROL ? routingChainId.get() : experimentRoutingChainId.get();
+    // Keep legacy single-chain keys; namespace dual-chain assignments even for identical IDs.
+    if (!experiment.isEmpty())
+      chainId = SessionRoutingStore.chainId(List.of(selection.name(), chainId));
     return new SessionRoutingKey(
-        Objects.toString(context.session().appName(), ""),
-        sessionId,
-        agentName,
-        routingChainId.get());
+        Objects.toString(context.session().appName(), ""), sessionId, agentName, chainId);
   }
 
   private static String routingSessionId(InvocationContext context) {
@@ -197,15 +255,18 @@ public class FailoverLlm extends BaseLlm {
   }
 
   private Flowable<LlmResponse> attempt(
+      List<FailoverModel> selectedChain,
       int index,
       LlmRequest llmRequest,
       boolean stream,
       InvocationContext context,
       SessionRoute route) {
-    return Flowable.defer(() -> attemptModel(index, llmRequest, stream, context, false, route));
+    return Flowable.defer(
+        () -> attemptModel(selectedChain, index, llmRequest, stream, context, false, route));
   }
 
   private Flowable<LlmResponse> attemptModel(
+      List<FailoverModel> selectedChain,
       int index,
       LlmRequest llmRequest,
       boolean stream,
@@ -213,21 +274,22 @@ public class FailoverLlm extends BaseLlm {
       boolean sessionAssigned,
       SessionRoute route) {
     final int attemptIndex = index;
-    final String attemptModel = safeModelName(attemptIndex);
+    final String attemptModel = safeModelName(selectedChain, attemptIndex);
 
     final CircuitBreaker breaker = config.circuitBreaker().orElse(null);
     if (breaker != null) {
       if (!sessionAssigned && !breaker.isHealthy(attemptModel)) {
-        boolean hasNext = attemptIndex + 1 < chain.size();
+        boolean hasNext = attemptIndex + 1 < selectedChain.size();
         if (hasNext) {
-          return attempt(attemptIndex + 1, llmRequest, stream, context, route);
+          return attempt(selectedChain, attemptIndex + 1, llmRequest, stream, context, route);
         } else {
           LlmError cbError =
               LlmError.builder(attemptModel)
                   .category(LlmFailureCategory.UNAVAILABLE)
                   .message("Model skipped because its circuit is open: " + attemptModel)
                   .build();
-          LlmCallMetrics.recordExhausted(cbError, model(), chain.size());
+          LlmCallMetrics.recordExhausted(
+              cbError, safeModelName(selectedChain, 0), selectedChain.size());
           IllegalStateException unavailable =
               new IllegalStateException(
                   "All models in failover chain are exhausted or inactive (circuit breaker open): "
@@ -242,7 +304,7 @@ public class FailoverLlm extends BaseLlm {
     final AtomicBoolean failed = new AtomicBoolean(false);
     final AtomicBoolean receivedResponse = new AtomicBoolean(false);
     final AtomicBoolean emittedContent = new AtomicBoolean(false);
-    final BaseLlm attemptLlm = resolve(attemptIndex);
+    final BaseLlm attemptLlm = resolve(selectedChain, attemptIndex);
     LlmCallMetrics.recordAttemptStart(context, attemptLlm.model());
 
     // IMPORTANT: Ensure the per-attempt request's model name matches the model being invoked.
@@ -251,38 +313,42 @@ public class FailoverLlm extends BaseLlm {
     // this field, a cross-provider failover chain can accidentally call the fallback provider with
     // the primary provider's model identifier (e.g. Azure deployment name leaking into Gemini),
     // leading to confusing "model not found" errors on the fallback attempt.
-    final LlmRequest attemptRequest =
-        llmRequest.model().isPresent()
-            ? llmRequest.toBuilder().model(attemptLlm.model()).build()
-            : llmRequest;
-
-    // Defer so the underlying call (and any eager work it does on subscription) is only triggered
-    // when this attempt is actually reached.
     Flowable<LlmResponse> flow =
-        Flowable.defer(() -> attemptLlm.generateContent(attemptRequest, stream));
+        selectedChain
+            .get(attemptIndex)
+            .prepare(llmRequest, context)
+            .flatMapPublisher(
+                attemptRequest ->
+                    Flowable.defer(
+                        () -> attemptLlm.generateContent(attemptRequest, stream, context)));
 
     // 1) Convert in-band error responses (errorCode set) into exceptions so they share the failover
     // path with thrown errors. Also stamp modelVersion when the provider omits it (Azure/Bedrock)
     // so downstream token logging (rae_tokens) records the model that actually ran.
     flow =
-        flow.map(
+        flow.concatMapSingle(
             response -> {
-              LlmErrorClassifier.classifyInBand(attemptModel, response)
-                  .ifPresent(
-                      error -> {
-                        if (config.shouldFailover(error)) {
-                          throw new InBandFailureException(error);
-                        }
-                        if (failed.compareAndSet(false, true)) {
-                          recordOutcome(breaker, attemptModel, attemptId, false);
-                          LlmCallMetrics.recordFailure(error, attemptIndex, model());
-                          LlmCallMetrics.recordAttemptFailure(context, error);
-                        }
-                      });
-              if (response.modelVersion().map(String::isBlank).orElse(true)) {
-                return response.toBuilder().modelVersion(attemptModel).build();
+              Completable notification = Completable.complete();
+              Optional<LlmError> inBandError =
+                  LlmErrorClassifier.classifyInBand(attemptModel, response);
+              if (inBandError.isPresent()) {
+                LlmError error = inBandError.get();
+                if (config.shouldFailover(error)) {
+                  throw new InBandFailureException(error);
+                }
+                if (failed.compareAndSet(false, true)) {
+                  recordOutcome(breaker, attemptModel, attemptId, false);
+                  LlmCallMetrics.recordFailure(
+                      error, attemptIndex, safeModelName(selectedChain, 0));
+                  LlmCallMetrics.recordAttemptFailure(context, error);
+                  notification = notifyAttemptFailure(context, attemptIndex);
+                }
               }
-              return response;
+              LlmResponse result =
+                  response.modelVersion().map(String::isBlank).orElse(true)
+                      ? response.toBuilder().modelVersion(attemptModel).build()
+                      : response;
+              return notification.andThen(io.reactivex.rxjava3.core.Single.just(result));
             });
 
     // 2) Treat silent empty completion (e.g. Azure/Bedrock non-2xx) as a failure.
@@ -306,7 +372,8 @@ public class FailoverLlm extends BaseLlm {
           flow.doOnNext(
               response -> {
                 if (recorded.compareAndSet(false, true)) {
-                  LlmCallMetrics.recordFallbackSuccess(attemptModel, model(), attemptIndex);
+                  LlmCallMetrics.recordFallbackSuccess(
+                      attemptModel, safeModelName(selectedChain, 0), attemptIndex);
                 }
               });
     }
@@ -345,27 +412,31 @@ public class FailoverLlm extends BaseLlm {
                   ? ((InBandFailureException) throwable).error()
                   : LlmErrorClassifier.classify(attemptModel, throwable);
 
+          Completable notification = Completable.complete();
           if (failed.compareAndSet(false, true)) {
+            notification = notifyAttemptFailure(context, attemptIndex);
             recordOutcome(breaker, attemptModel, attemptId, false);
-            LlmCallMetrics.recordFailure(error, attemptIndex, model());
+            LlmCallMetrics.recordFailure(error, attemptIndex, safeModelName(selectedChain, 0));
             LlmCallMetrics.recordAttemptFailure(context, error);
           }
 
           if (stream && emittedContent.get() && !config.failoverOnPartialStream()) {
             logger.warn(
                 "Not switching models after streaming content was emitted: model={}", attemptModel);
-            return Flowable.error(unwrapForPropagation(throwable));
+            return notification.andThen(Flowable.error(unwrapForPropagation(throwable)));
           }
-          boolean hasNext = attemptIndex + 1 < chain.size();
+          boolean hasNext = attemptIndex + 1 < selectedChain.size();
           if (hasNext && config.shouldFailover(error)) {
-            return attempt(attemptIndex + 1, llmRequest, stream, context, route);
+            return notification.andThen(
+                attempt(selectedChain, attemptIndex + 1, llmRequest, stream, context, route));
           }
 
           if (!hasNext) {
-            LlmCallMetrics.recordExhausted(error, model(), chain.size());
+            LlmCallMetrics.recordExhausted(
+                error, safeModelName(selectedChain, 0), selectedChain.size());
           }
           // Non-retryable, or chain exhausted: propagate the original cause.
-          return Flowable.error(unwrapForPropagation(throwable));
+          return notification.andThen(Flowable.error(unwrapForPropagation(throwable)));
         });
   }
 
@@ -382,10 +453,25 @@ public class FailoverLlm extends BaseLlm {
     }
   }
 
+  /**
+   * Application extension point when an attempted model fails. The index is zero-based within the
+   * selected chain. Includes terminal and in-band failures; skipped and cancelled attempts do not
+   * invoke this hook. Applications own telemetry schemas and persistence.
+   */
+  protected Completable onAttemptFailure(InvocationContext context, int attemptIndex) {
+    return Completable.complete();
+  }
+
+  private Completable notifyAttemptFailure(InvocationContext context, int attemptIndex) {
+    return Completable.defer(() -> onAttemptFailure(context, attemptIndex))
+        .doOnError(error -> logger.warn("Failed-attempt hook failed", error))
+        .onErrorComplete();
+  }
+
   @Override
   public BaseLlmConnection connect(LlmRequest llmRequest) {
     // Live/bidi failover is out of scope; delegate to the primary model.
-    return resolve(0).connect(llmRequest);
+    return resolve(control, 0).connect(control.get(0).prepare(llmRequest, null).blockingGet());
   }
 
   /** Returns the failover config. */
@@ -407,26 +493,28 @@ public class FailoverLlm extends BaseLlm {
    * themselves).
    */
   public BaseLlm primary() {
-    return resolve(0);
+    return resolve(control, 0);
   }
 
   /** The ordered model names in the failover chain (primary first). For diagnostics. */
   public List<String> chainModelNames() {
-    List<String> names = new ArrayList<>(chain.size());
-    for (int i = 0; i < chain.size(); i++) {
-      names.add(safeModelName(i));
-    }
+    return chainModelNames(Chain.CONTROL);
+  }
+
+  public List<String> chainModelNames(Chain selection) {
+    List<FailoverModel> entries = selection == Chain.CONTROL ? control : experiment;
+    List<String> names = new ArrayList<>(entries.size());
+    for (int i = 0; i < entries.size(); i++) names.add(safeModelName(entries, i));
     return names;
   }
 
-  private BaseLlm resolve(int index) {
-    return Objects.requireNonNull(
-        chain.get(index).get(), "Failover chain supplier returned null at index " + index);
+  private static BaseLlm resolve(List<FailoverModel> entries, int index) {
+    return Objects.requireNonNull(entries.get(index).model(), "Failover model at index " + index);
   }
 
-  private String safeModelName(int index) {
+  private static String safeModelName(List<FailoverModel> entries, int index) {
     try {
-      return resolve(index).model();
+      return resolve(entries, index).model();
     } catch (RuntimeException e) {
       return "<unresolved-" + index + ">";
     }
@@ -453,15 +541,22 @@ public class FailoverLlm extends BaseLlm {
     return suppliers;
   }
 
-  private static String primaryModelName(List<Supplier<BaseLlm>> chain) {
-    if (chain == null || chain.isEmpty()) {
+  private static List<FailoverModel> toEntries(List<Supplier<BaseLlm>> suppliers) {
+    if (suppliers == null || suppliers.isEmpty()) {
+      throw new IllegalArgumentException("FailoverLlm requires at least a primary model.");
+    }
+    return suppliers.stream()
+        .map(supplier -> FailoverModel.builder().modelSupplier(supplier).build())
+        .toList();
+  }
+
+  private static String primaryEntryName(List<FailoverModel> entries) {
+    if (entries == null || entries.isEmpty()) {
       throw new IllegalArgumentException("FailoverLlm requires at least a primary model.");
     }
     try {
-      BaseLlm primary = chain.get(0).get();
-      return primary == null ? "failover" : primary.model();
+      return entries.get(0).model().model();
     } catch (RuntimeException e) {
-      // Primary not yet resolvable (lazy); name is informational only.
       return "failover";
     }
   }
@@ -483,7 +578,7 @@ public class FailoverLlm extends BaseLlm {
 
   /** Fluent builder for {@link FailoverLlm}. */
   public static final class Builder {
-    private final List<Supplier<BaseLlm>> chain = new ArrayList<>();
+    private final List<FailoverModel> chain = new ArrayList<>();
     private FailoverConfig config = FailoverConfig.defaults();
     private String routingAgentName;
     private String routingChainId;
@@ -512,6 +607,16 @@ public class FailoverLlm extends BaseLlm {
       return this;
     }
 
+    public Builder primary(FailoverModel primary) {
+      chain.add(Objects.requireNonNull(primary, "primary"));
+      return this;
+    }
+
+    public Builder fallback(FailoverModel fallback) {
+      chain.add(Objects.requireNonNull(fallback, "fallback"));
+      return this;
+    }
+
     public Builder config(FailoverConfig config) {
       this.config = config == null ? FailoverConfig.defaults() : config;
       return this;
@@ -535,14 +640,14 @@ public class FailoverLlm extends BaseLlm {
     }
 
     private void add(Supplier<BaseLlm> supplier) {
-      chain.add(Objects.requireNonNull(supplier, "model supplier"));
+      chain.add(FailoverModel.builder().modelSupplier(supplier).build());
     }
 
     public FailoverLlm build() {
       if (chain.isEmpty()) {
         throw new IllegalStateException("FailoverLlm.Builder requires at least a primary model.");
       }
-      return new FailoverLlm(chain, config, routingAgentName, routingChainId);
+      return fromEntries(chain, config, routingAgentName, routingChainId);
     }
   }
 }
