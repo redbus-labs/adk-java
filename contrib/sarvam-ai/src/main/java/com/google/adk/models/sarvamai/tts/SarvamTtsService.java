@@ -104,7 +104,7 @@ public final class SarvamTtsService {
             .readTimeout(config.readTimeout());
     builder
         .interceptors()
-        .removeIf(i -> i.getClass().getSimpleName().equals("SarvamRetryInterceptor"));
+        .removeIf(i -> i instanceof com.google.adk.models.sarvamai.SarvamRetryInterceptor);
     return builder.build();
   }
 
@@ -340,7 +340,11 @@ public final class SarvamTtsService {
     ScheduledFuture<?> cancelWatch =
         CANCEL_WATCHERS.scheduleWithFixedDelay(
             () -> {
-              if (cancelled.getAsBoolean() || caller.isInterrupted()) {
+              try {
+                if (cancelled.getAsBoolean() || caller.isInterrupted()) {
+                  call.cancel();
+                }
+              } catch (Throwable t) {
                 call.cancel();
               }
             },

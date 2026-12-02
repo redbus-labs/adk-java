@@ -38,7 +38,20 @@ public final class Pcm16UtteranceBuffer implements AutoCloseable {
   private static final Logger logger = LoggerFactory.getLogger(Pcm16UtteranceBuffer.class);
   private static final AtomicInteger WATCHDOG_THREAD_ID = new AtomicInteger();
   private static final ScheduledThreadPoolExecutor WATCHDOGS = createWatchdogs();
-  private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+
+  private static final class AudioBuffer extends ByteArrayOutputStream {
+    void trimHead(int keep) {
+      if (keep <= 0) {
+        reset();
+        return;
+      }
+      if (count <= keep) return;
+      System.arraycopy(buf, count - keep, buf, 0, keep);
+      count = keep;
+    }
+  }
+
+  private final AudioBuffer buffer = new AudioBuffer();
   private final double threshold;
   private final long silenceMs;
   private final int minimumSpeechBytes;
@@ -188,7 +201,13 @@ public final class Pcm16UtteranceBuffer implements AutoCloseable {
         ended = silenceElapsed();
         if (ended) active = false;
       }
-      if (ended) onEnd.run();
+      if (ended) {
+        try {
+          onEnd.run();
+        } catch (Throwable error) {
+          logger.warn("Unhandled exception in PCM utterance onEnd callback", error);
+        }
+      }
     }
   }
 
@@ -211,14 +230,7 @@ public final class Pcm16UtteranceBuffer implements AutoCloseable {
 
   private void trimBufferTail(int maxRetainedBytes) {
     int cap = maxRetainedBytes & ~1;
-    if (cap <= 0) {
-      buffer.reset();
-      return;
-    }
-    if (buffer.size() <= cap) return;
-    byte[] existing = buffer.toByteArray();
-    buffer.reset();
-    buffer.write(existing, existing.length - cap, cap);
+    buffer.trimHead(cap);
   }
 
   private boolean silenceElapsed() {
@@ -233,7 +245,13 @@ public final class Pcm16UtteranceBuffer implements AutoCloseable {
     synchronized (monitor) {
       ended = !closed && silenceElapsed();
       if (ended) active = false;
-      if (ended) onEnd.run();
+      if (ended) {
+        try {
+          onEnd.run();
+        } catch (Throwable error) {
+          logger.warn("Unhandled exception in PCM utterance onEnd callback", error);
+        }
+      }
     }
   }
 
