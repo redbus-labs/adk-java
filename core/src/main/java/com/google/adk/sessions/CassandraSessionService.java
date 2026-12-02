@@ -24,6 +24,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
 import com.google.adk.store.CassandraHelper;
+import com.google.adk.utils.DbCrypto;
 import com.google.common.collect.ImmutableList;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Maybe;
@@ -90,9 +91,12 @@ public final class CassandraSessionService implements BaseSessionService {
                   .lastUpdateTime(now)
                   .build();
 
-          // Store session in normalized structure
-          String stateJson = objectMapper.writeValueAsString(newSession.state());
-          String eventDataJson = objectMapper.writeValueAsString(newSession.events());
+          // Store session in normalized structure (encrypted at rest)
+          DbCrypto crypto = DbCrypto.getInstance();
+          String stateJson =
+              crypto.encryptText(objectMapper.writeValueAsString(newSession.state()));
+          String eventDataJson =
+              crypto.encryptText(objectMapper.writeValueAsString(newSession.events()));
 
           session.execute(
               "INSERT INTO sessions (id, app_name, user_id, state, event_data, last_update_time) VALUES (?, ?, ?, ?, ?, ?)",
@@ -130,8 +134,9 @@ public final class CassandraSessionService implements BaseSessionService {
             return null;
           }
 
-          String stateJson = row.getString("state");
-          String eventDataJson = row.getString("event_data");
+          DbCrypto crypto = DbCrypto.getInstance();
+          String stateJson = crypto.decryptText(row.getString("state"));
+          String eventDataJson = crypto.decryptText(row.getString("event_data"));
           long lastUpdateTimeMillis = row.getLong("last_update_time");
 
           ConcurrentMap<String, Object> state =
@@ -245,13 +250,15 @@ public final class CassandraSessionService implements BaseSessionService {
           session.lastUpdateTime(getInstantFromEvent(event));
 
           // Update session table with new event_data and timestamp
-          String eventDataJson = objectMapper.writeValueAsString(session.events());
+          DbCrypto crypto = DbCrypto.getInstance();
+          String eventDataJson =
+              crypto.encryptText(objectMapper.writeValueAsString(session.events()));
           this.session.execute(
               "INSERT INTO sessions (id, app_name, user_id, state, event_data, last_update_time) VALUES (?, ?, ?, ?, ?, ?)",
               session.id(),
               session.appName(),
               session.userId(),
-              objectMapper.writeValueAsString(session.state()),
+              crypto.encryptText(objectMapper.writeValueAsString(session.state())),
               eventDataJson,
               session.lastUpdateTime().toEpochMilli());
 
@@ -286,6 +293,7 @@ public final class CassandraSessionService implements BaseSessionService {
             ? event.content().get().role().get()
             : null;
 
+    DbCrypto crypto = DbCrypto.getInstance();
     // Insert event
     this.session.execute(
         "INSERT INTO events (id, session_id, author, actions_state_delta, actions_artifact_delta, "
@@ -294,9 +302,9 @@ public final class CassandraSessionService implements BaseSessionService {
         event.id(),
         session.id(),
         event.author(),
-        stateDelta,
-        artifactDelta,
-        requestedAuthConfigs,
+        crypto.encryptText(stateDelta),
+        crypto.encryptText(artifactDelta),
+        crypto.encryptText(requestedAuthConfigs),
         transferToAgent,
         contentRole,
         event.timestamp(),
@@ -345,6 +353,7 @@ public final class CassandraSessionService implements BaseSessionService {
       partType = "unknown";
     }
 
+    DbCrypto crypto = DbCrypto.getInstance();
     this.session.execute(
         "INSERT INTO event_content_parts (event_id, session_id, part_type, text_content, "
             + "function_call_id, function_call_name, function_call_args, function_response_id, "
@@ -352,13 +361,13 @@ public final class CassandraSessionService implements BaseSessionService {
         eventId,
         sessionId,
         partType,
-        textContent,
+        crypto.encryptText(textContent),
         functionCallId,
         functionCallName,
-        functionCallArgs,
+        crypto.encryptText(functionCallArgs),
         functionResponseId,
         functionResponseName,
-        functionResponseData,
+        crypto.encryptText(functionResponseData),
         Instant.now().toEpochMilli());
   }
 

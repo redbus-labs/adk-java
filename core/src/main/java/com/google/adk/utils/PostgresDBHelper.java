@@ -146,13 +146,13 @@ public class PostgresDBHelper {
 
         try (PreparedStatement pstmt = conn.prepareStatement(upsertSql)) {
 
-          // System.out.println("Event JSON: " + eventJson.toString());
+          DbCrypto crypto = DbCrypto.getInstance();
           pstmt.setString(1, session.id());
           pstmt.setString(2, session.appName());
           pstmt.setString(3, session.userId());
-          pstmt.setString(4, objectMapper.writeValueAsString(session.state()));
+          pstmt.setString(4, crypto.encryptJsonb(objectMapper.writeValueAsString(session.state())));
           pstmt.setObject(5, Timestamp.from(session.lastUpdateTime()));
-          pstmt.setString(6, eventJson.toString());
+          pstmt.setString(6, crypto.encryptJsonb(eventJson.toString()));
           /** Execute the upsert statement. */
           pstmt.executeUpdate();
 
@@ -221,17 +221,25 @@ public class PostgresDBHelper {
             parts = new JSONArray();
           }
 
+          DbCrypto crypto = DbCrypto.getInstance();
+          Object stateDeltaObj = actions.opt("stateDelta");
+          Object artifactDeltaObj = actions.opt("artifactDelta");
+          Object reqAuthObj = actions.opt("requestedAuthConfigs");
+
           stmtEvents.setString(1, ev.getString("id"));
           stmtEvents.setString(2, session.id());
           stmtEvents.setString(3, ev.optString("author"));
-          stmtEvents.setString(4, actions.opt("stateDelta").toString());
-          stmtEvents.setString(5, actions.opt("artifactDelta").toString());
-          stmtEvents.setString(6, actions.opt("requestedAuthConfigs").toString());
+          stmtEvents.setString(
+              4, crypto.encryptJsonb(stateDeltaObj != null ? stateDeltaObj.toString() : "{}"));
+          stmtEvents.setString(
+              5,
+              crypto.encryptJsonb(artifactDeltaObj != null ? artifactDeltaObj.toString() : "{}"));
+          stmtEvents.setString(
+              6, crypto.encryptJsonb(reqAuthObj != null ? reqAuthObj.toString() : "{}"));
           stmtEvents.setString(7, actions.optString("transferToAgent", null));
           stmtEvents.setString(8, content.optString("role"));
           stmtEvents.setLong(9, ev.getLong("timestamp"));
           stmtEvents.setString(10, ev.optString("invocationId"));
-          // System.out.println("Executing event insert: " + stmtEvents.toString());
           stmtEvents.executeUpdate();
           conn.commit();
 
@@ -245,19 +253,26 @@ public class PostgresDBHelper {
             stmtParts.setString(1, ev.getString("id"));
             stmtParts.setString(2, session.id());
             stmtParts.setString(3, type);
-            stmtParts.setString(4, part.optString("text", null));
+            stmtParts.setString(4, crypto.encryptText(part.optString("text", null)));
 
             JSONObject fc = part.optJSONObject("functionCall");
             JSONObject fr = part.optJSONObject("functionResponse");
 
             stmtParts.setString(5, fc != null ? fc.optString("id", null) : null);
             stmtParts.setString(6, fc != null ? fc.optString("name", null) : null);
-            stmtParts.setString(7, fc != null ? fc.opt("args").toString() : null);
+            stmtParts.setString(
+                7,
+                fc != null && fc.opt("args") != null
+                    ? crypto.encryptJsonb(fc.opt("args").toString())
+                    : null);
 
             stmtParts.setString(8, fr != null ? fr.optString("id", null) : null);
             stmtParts.setString(9, fr != null ? fr.optString("name", null) : null);
-            stmtParts.setString(10, fr != null ? fr.opt("response").toString() : null);
-            // System.out.println("Executing event insert: " + stmtParts.toString());
+            stmtParts.setString(
+                10,
+                fr != null && fr.opt("response") != null
+                    ? crypto.encryptJsonb(fr.opt("response").toString())
+                    : null);
 
             stmtParts.executeUpdate();
           }
@@ -283,12 +298,15 @@ public class PostgresDBHelper {
       throws JsonProcessingException {
     String useKafka = PropertiesHelper.getInstance().getValue("use_kafka");
     try {
+      DbCrypto crypto = DbCrypto.getInstance();
       JSONObject sessionJson = new JSONObject();
       sessionJson.put("id", session.id());
       sessionJson.put("appName", session.appName());
       sessionJson.put("userId", session.userId());
-      sessionJson.put("state", new JSONObject(objectMapper.writeValueAsString(session.state())));
-      sessionJson.put("event_data", eventJson.toString());
+      sessionJson.put(
+          "state",
+          new JSONObject(crypto.encryptJsonb(objectMapper.writeValueAsString(session.state()))));
+      sessionJson.put("event_data", crypto.encryptJsonb(eventJson.toString()));
       sessionJson.put(
           "lastUpdateTime",
           (double) session.lastUpdateTime().getEpochSecond()
@@ -338,13 +356,14 @@ public class PostgresDBHelper {
       pstmt.setString(1, id);
       try (ResultSet rs = pstmt.executeQuery()) {
         if (rs.next()) {
-          // Extract data from ResultSet
+          // Extract and decrypt data from ResultSet (dual-read safe for unencrypted legacy rows)
+          DbCrypto crypto = DbCrypto.getInstance();
           String sessionId = rs.getString("id");
           String appName = rs.getString("app_name");
           String userId = rs.getString("user_id");
-          String stateDataJson = rs.getString("state"); // This is the JSONB string
+          String stateDataJson = crypto.decryptJsonb(rs.getString("state"));
           Instant lastUpdateTime = rs.getTimestamp("last_update_time").toInstant();
-          JSONObject eventJson = new JSONObject(rs.getString("event_data"));
+          JSONObject eventJson = new JSONObject(crypto.decryptJsonb(rs.getString("event_data")));
           JSONArray eventArr = new JSONArray(eventJson.getString("events"));
 
           // Create a Jackson JsonNode to reconstruct the Session structure expected by
