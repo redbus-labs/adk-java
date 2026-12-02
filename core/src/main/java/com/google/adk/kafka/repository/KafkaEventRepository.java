@@ -3,6 +3,7 @@ package com.google.adk.kafka.repository;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.adk.kafka.model.KafkaEventData;
+import com.google.adk.utils.DbCrypto;
 import com.google.adk.utils.PostgresDBHelper;
 import java.sql.*;
 import java.sql.Timestamp;
@@ -65,12 +66,13 @@ public class KafkaEventRepository {
       // Convert LastUpdateTime to Timestamp
       Timestamp lastUpdateTime = convertToTimestamp(eventAttributes.getLastUpdateTime());
 
+      DbCrypto crypto = DbCrypto.getInstance();
       stmt.setString(1, eventAttributes.getId());
       stmt.setString(2, eventAttributes.getAppName());
       stmt.setString(3, eventAttributes.getUserId());
-      stmt.setString(4, stateJson);
+      stmt.setString(4, crypto.encryptJsonb(stateJson));
       stmt.setTimestamp(5, lastUpdateTime);
-      stmt.setString(6, eventAttributes.getEventData());
+      stmt.setString(6, crypto.encryptJsonb(eventAttributes.getEventData()));
 
       int rowsAffected = stmt.executeUpdate();
 
@@ -131,12 +133,14 @@ public class KafkaEventRepository {
 
       stmt = conn.prepareStatement(upsertSql);
 
+      DbCrypto crypto = DbCrypto.getInstance();
       stmt.setString(1, event.getId());
       stmt.setString(2, sessionId);
       stmt.setString(3, event.getAuthor());
-      stmt.setString(4, safeJsonString(event.getActions().getStateDelta()));
-      stmt.setString(5, safeJsonString(event.getActions().getArtifactDelta()));
-      stmt.setString(6, safeJsonString(event.getActions().getRequestedAuthConfigs()));
+      stmt.setString(4, crypto.encryptJsonb(safeJsonString(event.getActions().getStateDelta())));
+      stmt.setString(5, crypto.encryptJsonb(safeJsonString(event.getActions().getArtifactDelta())));
+      stmt.setString(
+          6, crypto.encryptJsonb(safeJsonString(event.getActions().getRequestedAuthConfigs())));
       stmt.setString(7, event.getActions().getTransferToAgent());
       stmt.setString(8, event.getContent().getRole());
       stmt.setLong(9, event.getTimestamp());
@@ -240,16 +244,17 @@ public class KafkaEventRepository {
             continue;
         }
 
+        DbCrypto crypto = DbCrypto.getInstance();
         stmt.setString(1, eventId);
         stmt.setString(2, sessionId);
         stmt.setString(3, partType);
-        stmt.setString(4, textContent);
+        stmt.setString(4, crypto.encryptText(textContent));
         stmt.setString(5, functionCallId);
         stmt.setString(6, functionCallName);
-        stmt.setString(7, safeJsonString(functionCallArgs));
+        stmt.setString(7, crypto.encryptJsonb(safeJsonString(functionCallArgs)));
         stmt.setString(8, functionResponseId);
         stmt.setString(9, functionResponseName);
-        stmt.setString(10, safeJsonString(functionResponseData));
+        stmt.setString(10, crypto.encryptJsonb(safeJsonString(functionResponseData)));
 
         stmt.addBatch();
       }
@@ -339,12 +344,13 @@ public class KafkaEventRepository {
    */
   private KafkaEventData.EventsData parseEventData(String eventDataJson) {
     try {
+      String decryptedJson = DbCrypto.getInstance().decryptJsonb(eventDataJson);
       // The event_data field contains a JSON string that needs to be parsed
       // This is similar to the Go implementation's two-pass parsing
 
       // First, try to parse as a direct JSON object
       try {
-        return objectMapper.readValue(eventDataJson, KafkaEventData.EventsData.class);
+        return objectMapper.readValue(decryptedJson, KafkaEventData.EventsData.class);
       } catch (Exception e) {
         logger.debug("Direct parsing failed, trying alternative parsing: {}", e.getMessage());
       }
@@ -353,7 +359,7 @@ public class KafkaEventRepository {
       // This handles cases where the JSON might be double-encoded or have escaped quotes
 
       // Remove outer quotes if present and unescape inner quotes
-      String cleanedJson = eventDataJson;
+      String cleanedJson = decryptedJson;
       if (cleanedJson.startsWith("\"") && cleanedJson.endsWith("\"")) {
         cleanedJson = cleanedJson.substring(1, cleanedJson.length() - 1);
         cleanedJson = cleanedJson.replace("\\\"", "\"");
