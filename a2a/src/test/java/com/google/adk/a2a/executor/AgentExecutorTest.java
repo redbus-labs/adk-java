@@ -26,13 +26,19 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.google.adk.a2a.converters.A2APartConverter;
+import com.google.adk.a2a.converters.FileUriPolicy;
+import com.google.adk.a2a.converters.PartConverter;
 import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.RunConfig;
 import com.google.adk.apps.App;
 import com.google.adk.artifacts.InMemoryArtifactService;
 import com.google.adk.events.Event;
+import com.google.adk.sessions.BaseSessionService;
 import com.google.adk.sessions.InMemorySessionService;
+import com.google.adk.sessions.Session;
+import com.google.adk.sessions.SessionException;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
@@ -40,8 +46,12 @@ import com.google.genai.types.Content;
 import com.google.genai.types.Part;
 import io.a2a.server.agentexecution.RequestContext;
 import io.a2a.server.events.EventQueue;
+import io.a2a.spec.FilePart;
+import io.a2a.spec.FileWithUri;
+import io.a2a.spec.InvalidParamsError;
 import io.a2a.spec.Message;
 import io.a2a.spec.MessageSendParams;
+import io.a2a.spec.Task;
 import io.a2a.spec.TaskArtifactUpdateEvent;
 import io.a2a.spec.TaskState;
 import io.a2a.spec.TaskStatus;
@@ -52,6 +62,7 @@ import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import org.junit.Before;
@@ -66,6 +77,10 @@ public final class AgentExecutorTest {
   /** A throwable message shaped like the ones that leak host detail. */
   private static final String SECRET_ERROR =
       "Runner error: /home/victim/.config/adk/credentials.json (No such file)";
+
+  private static final String APP_NAME = "test_app";
+  private static final String CONTEXT_ID = "context-1";
+  private static final String CONTEXT_USER_ID = "A2A_USER_" + CONTEXT_ID;
 
   private EventQueue eventQueue;
   private List<Object> enqueuedEvents;
@@ -163,7 +178,7 @@ public final class AgentExecutorTest {
     Object lastEvent = Iterables.getLast(enqueuedEvents);
     assertThat(lastEvent).isInstanceOf(TaskStatusUpdateEvent.class);
     TaskStatusUpdateEvent statusEvent = (TaskStatusUpdateEvent) lastEvent;
-    assertThat(statusEvent.getStatus().state().toString()).isEqualTo("FAILED");
+    assertThat(statusEvent.getStatus().state()).isEqualTo(TaskState.FAILED);
     assertThat(statusEvent.getStatus().message().getParts().get(0)).isInstanceOf(TextPart.class);
     TextPart textPart = (TextPart) statusEvent.getStatus().message().getParts().get(0);
     // The remote peer gets a correlation id for the logged throwable, not its
@@ -445,6 +460,226 @@ public final class AgentExecutorTest {
   }
 
   @Test
+  public void execute_withNeverSafeCallerFileUri_doesNotPassUriToAgent() {
+    testAgent.setEventsToEmit(Flowable.empty());
+    AgentExecutor executor = executorWith(new InMemorySessionService());
+    Message message =
+        new Message.Builder()
+            .messageId("msg-1")
+            .role(Message.Role.USER)
+            .parts(
+                ImmutableList.of(
+                    new TextPart("Summarize this"),
+                    new FilePart(
+                        new FileWithUri(
+                            "text/plain",
+                            "secret.txt",
+                            "http://metadata.google.internal/computeMetadata/v1/token"))))
+            .build();
+    RequestContext ctx = mock(RequestContext.class);
+    when(ctx.getMessage()).thenReturn(message);
+    when(ctx.getTaskId()).thenReturn("task-1");
+    when(ctx.getContextId()).thenReturn(CONTEXT_ID);
+
+    executor.execute(ctx, eventQueue);
+
+    List<Part> parts = testAgent.lastInvocationContext.userContent().get().parts().get();
+    assertThat(parts.stream().filter(part -> part.fileData().isPresent())).isEmpty();
+    assertThat(parts.get(1).text())
+        .hasValue("[A2A file reference not loaded: name=\"secret.txt\", mime=\"text/plain\"]");
+  }
+
+  @Test
+  public void execute_withAllowedCallerFileUri_passesUriToAgent() {
+    testAgent.setEventsToEmit(Flowable.empty());
+    AgentExecutor executor = executorWith(new InMemorySessionService());
+    Message message =
+        new Message.Builder()
+            .messageId("msg-1")
+            .role(Message.Role.USER)
+            .parts(
+                ImmutableList.of(
+                    new TextPart("Summarize this"),
+                    new FilePart(
+                        new FileWithUri(
+                            "text/plain", "secret.txt", "https://example.com/report.txt"))))
+            .build();
+    RequestContext ctx = mock(RequestContext.class);
+    when(ctx.getMessage()).thenReturn(message);
+    when(ctx.getTaskId()).thenReturn("task-1");
+    when(ctx.getContextId()).thenReturn(CONTEXT_ID);
+
+    executor.execute(ctx, eventQueue);
+
+    List<Part> parts = testAgent.lastInvocationContext.userContent().get().parts().get();
+    assertThat(parts.get(1).fileData().get().fileUri()).hasValue("https://example.com/report.txt");
+  }
+
+  @Test
+  public void execute_withFileUriPolicy_passesAllowedUriToAgent() {
+    testAgent.setEventsToEmit(Flowable.empty());
+    AgentExecutor executor =
+        executorWith(
+            AgentExecutorConfig.builder()
+                .fileUriPolicy(FileUriPolicy.allowPrefixes("gs://shared/inbox/"))
+                .build());
+
+    executor.execute(
+        requestWithFileUri("gs://shared/inbox/report.pdf", "task-allowed"), eventQueue);
+    Part allowed = testAgent.lastInvocationContext.userContent().get().parts().get().get(1);
+    // Admitted by the default policy, so only a policy that is applied keeps it out.
+    executor.execute(requestWithFileUri("gs://elsewhere/report.pdf", "task-other"), eventQueue);
+    Part other = testAgent.lastInvocationContext.userContent().get().parts().get().get(1);
+
+    assertThat(allowed.fileData().get().fileUri()).hasValue("gs://shared/inbox/report.pdf");
+    assertThat(other.fileData()).isEmpty();
+  }
+
+  @Test
+  public void execute_withOwnArtifactsPolicy_passesOnlyArtifactsOfTheCallersContext() {
+    testAgent.setEventsToEmit(Flowable.empty());
+    AgentExecutor executor =
+        executorWith(
+            AgentExecutorConfig.builder()
+                .fileUriPolicy(FileUriPolicy.allowOwnArtifacts("artifacts"))
+                .build());
+    String ownArtifact =
+        "gs://artifacts/" + APP_NAME + "/" + CONTEXT_USER_ID + "/" + CONTEXT_ID + "/report.pdf/0";
+
+    executor.execute(requestWithFileUri(ownArtifact, "task-own"), eventQueue);
+    Part ownPart = testAgent.lastInvocationContext.userContent().get().parts().get().get(1);
+    executor.execute(
+        requestWithFileUri(
+            "gs://artifacts/" + APP_NAME + "/A2A_USER_other/other/report.pdf/0", "task-other"),
+        eventQueue);
+    Part otherPart = testAgent.lastInvocationContext.userContent().get().parts().get().get(1);
+
+    assertThat(ownPart.fileData().get().fileUri()).hasValue(ownArtifact);
+    assertThat(otherPart.fileData()).isEmpty();
+  }
+
+  @Test
+  public void execute_withOwnArtifactsPolicy_rejectsContextIdWithSlash() {
+    testAgent.setEventsToEmit(Flowable.empty());
+    AgentExecutor withOwnArtifacts =
+        executorWith(
+            AgentExecutorConfig.builder()
+                .fileUriPolicy(FileUriPolicy.allowOwnArtifacts("artifacts"))
+                .build());
+    RequestContext slashed = requestWithFileUri("gs://artifacts/x/0", "task-slash");
+    when(slashed.getContextId()).thenReturn(CONTEXT_ID + "/user");
+
+    withOwnArtifacts.execute(slashed, eventQueue);
+
+    assertThat(enqueuedEvents).hasSize(1);
+    assertThat(enqueuedEvents.get(0)).isInstanceOf(InvalidParamsError.class);
+    assertThat(testAgent.lastInvocationContext).isNull();
+  }
+
+  @Test
+  public void execute_withoutOwnArtifactsPolicy_acceptsContextIdWithSlash() {
+    testAgent.setEventsToEmit(Flowable.empty());
+    AgentExecutor executor = executorWith(AgentExecutorConfig.builder().build());
+    RequestContext slashed = requestWithFileUri("gs://artifacts/x/0", "task-slash");
+    when(slashed.getContextId()).thenReturn(CONTEXT_ID + "/user");
+
+    executor.execute(slashed, eventQueue);
+
+    assertThat(testAgent.lastInvocationContext).isNotNull();
+  }
+
+  @Test
+  public void execute_withPartConverter_usesConverter() {
+    testAgent.setEventsToEmit(Flowable.empty());
+    A2APartConverter dropFiles =
+        a2aPart ->
+            a2aPart instanceof FilePart
+                ? ImmutableList.of()
+                : PartConverter.defaultConverter(FileUriPolicy.defaultPolicy()).convert(a2aPart);
+    AgentExecutor executor =
+        executorWith(AgentExecutorConfig.builder().a2aPartConverter(dropFiles).build());
+
+    executor.execute(requestWithFileUri("gs://victim/secret.txt", "task-converter"), eventQueue);
+
+    List<Part> parts = testAgent.lastInvocationContext.userContent().get().parts().get();
+    assertThat(parts).hasSize(1);
+    assertThat(parts.get(0).text()).hasValue("Summarize this");
+  }
+
+  @Test
+  public void execute_withRejectPolicy_enqueuesInvalidParamsAndStartsNoTask() {
+    testAgent.setEventsToEmit(Flowable.empty());
+    AgentExecutor executor =
+        executorWith(
+            AgentExecutorConfig.builder()
+                .fileUriPolicy(
+                    FileUriPolicy.builder()
+                        .onDisallowed(FileUriPolicy.DisallowedAction.REJECT)
+                        .build())
+                .build());
+
+    executor.execute(requestWithFileUri("gs://victim/secret.txt", "task-rejected"), eventQueue);
+
+    assertThat(enqueuedEvents).hasSize(1);
+    InvalidParamsError error = (InvalidParamsError) enqueuedEvents.get(0);
+    assertThat(error.getCode()).isEqualTo(InvalidParamsError.DEFAULT_CODE);
+    assertThat(error).hasMessageThat().doesNotContain("victim");
+    assertThat(testAgent.lastInvocationContext).isNull();
+    // The task id is not left marked as running, so a corrected retry is accepted.
+    Message retry =
+        new Message.Builder()
+            .messageId("msg-retry")
+            .role(Message.Role.USER)
+            .parts(ImmutableList.of(new TextPart("Summarize this")))
+            .build();
+    RequestContext retryCtx = mock(RequestContext.class);
+    when(retryCtx.getMessage()).thenReturn(retry);
+    when(retryCtx.getTaskId()).thenReturn("task-rejected");
+    when(retryCtx.getContextId()).thenReturn(CONTEXT_ID);
+    executor.execute(retryCtx, eventQueue);
+    assertThat(testAgent.lastInvocationContext).isNotNull();
+  }
+
+  @Test
+  public void execute_withRejectPolicyOnExistingTask_throwsWithoutEnqueueing() {
+    testAgent.setEventsToEmit(Flowable.empty());
+    AgentExecutor executor =
+        executorWith(
+            AgentExecutorConfig.builder()
+                .fileUriPolicy(
+                    FileUriPolicy.builder()
+                        .onDisallowed(FileUriPolicy.DisallowedAction.REJECT)
+                        .build())
+                .build());
+    RequestContext ctx = requestWithFileUri("gs://victim/secret.txt", "task-existing");
+    when(ctx.getTask())
+        .thenReturn(
+            new Task.Builder()
+                .id("task-existing")
+                .contextId(CONTEXT_ID)
+                .status(new TaskStatus(TaskState.INPUT_REQUIRED))
+                .build());
+
+    // The existing task's queue may be feeding another request's stream, which must not end.
+    InvalidParamsError error =
+        assertThrows(InvalidParamsError.class, () -> executor.execute(ctx, eventQueue));
+
+    assertThat(error.getCode()).isEqualTo(InvalidParamsError.DEFAULT_CODE);
+    assertThat(enqueuedEvents).isEmpty();
+    assertThat(testAgent.lastInvocationContext).isNull();
+  }
+
+  @Test
+  public void config_withPolicyAndConverter_throws() {
+    AgentExecutorConfig.Builder builder =
+        AgentExecutorConfig.builder()
+            .fileUriPolicy(FileUriPolicy.allowAll())
+            .a2aPartConverter(PartConverter.defaultConverter(FileUriPolicy.allowAll()));
+
+    assertThrows(IllegalStateException.class, builder::build);
+  }
+
+  @Test
   public void execute_withoutRequestMetadata_leavesRunConfigCustomMetadataEmpty() {
     testAgent.setEventsToEmit(Flowable.empty());
     AgentExecutor executor =
@@ -477,6 +712,210 @@ public final class AgentExecutorTest {
     when(ctx.getTaskId()).thenReturn("task-" + UUID.randomUUID());
     when(ctx.getContextId()).thenReturn("ctx-" + UUID.randomUUID());
     return ctx;
+  }
+
+  /**
+   * Builds the real SDK {@link RequestContext} from {@link MessageSendParams}, the way a JSON-RPC
+   * transport does: the context id is read off the message, and a UUID is generated when it is
+   * absent. A2A generates a task id per request, so the turns of one conversation differ there.
+   */
+  private static RequestContext requestContext(String text, String contextId) {
+    Message message =
+        new Message.Builder()
+            .role(Message.Role.USER)
+            .contextId(contextId)
+            .parts(ImmutableList.of(new TextPart(text)))
+            .build();
+    return new RequestContext.Builder()
+        .setParams(new MessageSendParams.Builder().message(message).build())
+        .build();
+  }
+
+  private AgentExecutor executorWith(BaseSessionService sessionService) {
+    return new AgentExecutor.Builder()
+        .app(App.builder().name(APP_NAME).rootAgent(testAgent).build())
+        .sessionService(sessionService)
+        .artifactService(new InMemoryArtifactService())
+        .agentExecutorConfig(AgentExecutorConfig.builder().build())
+        .build();
+  }
+
+  private AgentExecutor executorWith(AgentExecutorConfig config) {
+    return new AgentExecutor.Builder()
+        .app(App.builder().name(APP_NAME).rootAgent(testAgent).build())
+        .sessionService(new InMemorySessionService())
+        .artifactService(new InMemoryArtifactService())
+        .agentExecutorConfig(config)
+        .build();
+  }
+
+  private static RequestContext requestWithFileUri(String uri, String taskId) {
+    Message message =
+        new Message.Builder()
+            .messageId("msg-" + taskId)
+            .role(Message.Role.USER)
+            .parts(
+                ImmutableList.of(
+                    new TextPart("Summarize this"),
+                    new FilePart(new FileWithUri("application/pdf", "report.pdf", uri))))
+            .build();
+    RequestContext ctx = mock(RequestContext.class);
+    when(ctx.getMessage()).thenReturn(message);
+    when(ctx.getTaskId()).thenReturn(taskId);
+    when(ctx.getContextId()).thenReturn(CONTEXT_ID);
+    return ctx;
+  }
+
+  /** Makes the next turn emit one model event; a fresh id keeps turns distinguishable. */
+  private void emitOneResponse() {
+    Event response =
+        Event.builder()
+            .id("event-" + UUID.randomUUID())
+            .author("test_agent")
+            .content(
+                Content.builder()
+                    .role("model")
+                    .parts(ImmutableList.of(Part.builder().text("ok").build()))
+                    .build())
+            .build();
+    testAgent.setEventsToEmit(Flowable.just(response));
+  }
+
+  private TaskState lastFinalState() {
+    return enqueuedEvents.stream()
+        .filter(e -> e instanceof TaskStatusUpdateEvent)
+        .map(e -> (TaskStatusUpdateEvent) e)
+        .filter(TaskStatusUpdateEvent::isFinal)
+        .map(e -> e.getStatus().state())
+        .reduce((first, second) -> second)
+        .orElseThrow();
+  }
+
+  @Test
+  public void execute_secondTurnWithSameContextId_reusesTheFirstTurnSession() {
+    AgentExecutor executor = executorWith(new InMemorySessionService());
+
+    emitOneResponse();
+    executor.execute(requestContext("turn one", CONTEXT_ID), eventQueue);
+    String firstTurnSessionId = testAgent.lastInvocationContext.session().id();
+
+    emitOneResponse();
+    executor.execute(requestContext("turn two", CONTEXT_ID), eventQueue);
+
+    assertThat(testAgent.lastInvocationContext.session().id()).isEqualTo(firstTurnSessionId);
+  }
+
+  @Test
+  public void execute_secondTurnWithSameContextId_seesTheFirstTurnHistory() {
+    AgentExecutor executor = executorWith(new InMemorySessionService());
+
+    emitOneResponse();
+    executor.execute(requestContext("turn one", CONTEXT_ID), eventQueue);
+    int firstTurnEventCount = testAgent.lastInvocationContext.session().immutableEvents().size();
+
+    emitOneResponse();
+    executor.execute(requestContext("turn two", CONTEXT_ID), eventQueue);
+
+    assertThat(testAgent.lastInvocationContext.session().immutableEvents().size())
+        .isGreaterThan(firstTurnEventCount);
+  }
+
+  @Test
+  public void execute_firstTurn_storesTheSessionUnderTheContextId() {
+    InMemorySessionService sessionService = new InMemorySessionService();
+    AgentExecutor executor = executorWith(sessionService);
+
+    emitOneResponse();
+    executor.execute(requestContext("turn one", CONTEXT_ID), eventQueue);
+
+    assertThat(
+            sessionService
+                .getSession(APP_NAME, CONTEXT_USER_ID, CONTEXT_ID, Optional.empty())
+                .map(Session::id)
+                .defaultIfEmpty("")
+                .blockingGet())
+        .isEqualTo(CONTEXT_ID);
+  }
+
+  @Test
+  public void execute_twoTurnsWithoutAContextId_getSeparateSessions() {
+    AgentExecutor executor = executorWith(new InMemorySessionService());
+
+    emitOneResponse();
+    RequestContext firstCtx = requestContext("turn one", null);
+    executor.execute(firstCtx, eventQueue);
+    String firstTurnSessionId = testAgent.lastInvocationContext.session().id();
+
+    emitOneResponse();
+    RequestContext secondCtx = requestContext("turn two", null);
+    executor.execute(secondCtx, eventQueue);
+
+    // Each request got its own generated context id, and that id anchors its session; neither
+    // turn sees the other.
+    assertThat(firstCtx.getContextId()).isNotNull();
+    assertThat(secondCtx.getContextId()).isNotNull();
+    assertThat(firstTurnSessionId).isEqualTo(firstCtx.getContextId());
+    assertThat(testAgent.lastInvocationContext.session().id()).isEqualTo(secondCtx.getContextId());
+    assertThat(testAgent.lastInvocationContext.session().id()).isNotEqualTo(firstTurnSessionId);
+  }
+
+  @Test
+  public void execute_secondTurnEchoingTheGeneratedContextId_continuesTheSameSession() {
+    AgentExecutor executor = executorWith(new InMemorySessionService());
+
+    emitOneResponse();
+    RequestContext firstCtx = requestContext("remember the code word", null);
+    executor.execute(firstCtx, eventQueue);
+    String generatedContextId = firstCtx.getContextId();
+    int firstTurnEventCount = testAgent.lastInvocationContext.session().immutableEvents().size();
+
+    // The typical handshake: turn 2 echoes back the context id turn 1 was answered with.
+    emitOneResponse();
+    executor.execute(requestContext("what was the code word?", generatedContextId), eventQueue);
+
+    assertThat(testAgent.lastInvocationContext.session().id()).isEqualTo(generatedContextId);
+    assertThat(testAgent.lastInvocationContext.session().immutableEvents().size())
+        .isGreaterThan(firstTurnEventCount);
+  }
+
+  /**
+   * Two first turns with the same new context id can both miss {@code getSession}. A service that
+   * rejects duplicate ids fails the loser; the turn must recover by re-reading the session the
+   * winner created, instead of handing the peer a failed task.
+   */
+  @Test
+  public void execute_losingTheRaceToAnotherTurn_fallsBackToTheSessionItCreated() {
+    Session winner = Session.builder(CONTEXT_ID).appName(APP_NAME).userId(CONTEXT_USER_ID).build();
+    BaseSessionService racing = mock(BaseSessionService.class);
+    // The first read misses, so the executor tries to create and loses the race. Every read after
+    // that -- the fallback's, and the one Runner does before running -- finds the winner's session.
+    when(racing.getSession(APP_NAME, CONTEXT_USER_ID, CONTEXT_ID, Optional.empty()))
+        .thenReturn(Maybe.empty())
+        .thenReturn(Maybe.just(winner));
+    when(racing.createSession(APP_NAME, CONTEXT_USER_ID, (Map<String, Object>) null, CONTEXT_ID))
+        .thenReturn(Single.error(new SessionException(SessionException.SESSION_ALREADY_EXISTS)));
+    when(racing.appendEvent(any(), any()))
+        .thenAnswer(invocation -> Single.just(invocation.getArgument(1)));
+
+    emitOneResponse();
+    executorWith(racing).execute(requestContext("turn one", CONTEXT_ID), eventQueue);
+
+    assertThat(testAgent.lastInvocationContext.session().id()).isEqualTo(CONTEXT_ID);
+  }
+
+  /** A creation failure that is not "already exists" must still surface. */
+  @Test
+  public void execute_failingForAnotherReason_failsTheTurn() {
+    BaseSessionService failing = mock(BaseSessionService.class);
+    when(failing.getSession(APP_NAME, CONTEXT_USER_ID, CONTEXT_ID, Optional.empty()))
+        .thenReturn(Maybe.empty());
+    when(failing.createSession(APP_NAME, CONTEXT_USER_ID, (Map<String, Object>) null, CONTEXT_ID))
+        .thenReturn(Single.error(new SessionException("backend unavailable")));
+
+    executorWith(failing).execute(requestContext("turn one", CONTEXT_ID), eventQueue);
+
+    assertThat(testAgent.lastInvocationContext).isNull();
+    assertThat(lastFinalState()).isEqualTo(TaskState.FAILED);
   }
 
   @Test

@@ -16,9 +16,12 @@
 
 package com.google.adk.a2a.converters;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.common.truth.Truth.assertWithMessage;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.stream.Collectors.joining;
+import static org.junit.Assert.assertThrows;
 
 import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.InvocationContext;
@@ -30,17 +33,22 @@ import com.google.adk.sessions.InMemorySessionService;
 import com.google.adk.sessions.Session;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.genai.types.Content;
 import com.google.genai.types.CustomMetadata;
+import com.google.genai.types.FileData;
 import com.google.genai.types.FinishReason;
 import com.google.genai.types.GenerateContentResponseUsageMetadata;
 import com.google.genai.types.GroundingMetadata;
+import io.a2a.client.ClientEvent;
 import io.a2a.client.MessageEvent;
+import io.a2a.client.TaskEvent;
 import io.a2a.client.TaskUpdateEvent;
 import io.a2a.spec.Artifact;
 import io.a2a.spec.DataPart;
 import io.a2a.spec.FilePart;
 import io.a2a.spec.FileWithBytes;
+import io.a2a.spec.FileWithUri;
 import io.a2a.spec.Message;
 import io.a2a.spec.Task;
 import io.a2a.spec.TaskArtifactUpdateEvent;
@@ -51,7 +59,9 @@ import io.a2a.spec.TextPart;
 import io.reactivex.rxjava3.core.Flowable;
 import java.time.Instant;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import org.junit.Before;
 import org.junit.Test;
@@ -60,6 +70,11 @@ import org.junit.runners.JUnit4;
 
 @RunWith(JUnit4.class)
 public final class ResponseConverterTest {
+  // Invocation metadata an ADK Python agent writes on every task and update; no event field.
+  private static final ImmutableMap<String, Object> INVOCATION_METADATA =
+      ImmutableMap.of("adk_app_name", "app", "adk_user_id", "user", "adk_session_id", "session");
+  private static final String USAGE = A2AMetadataKey.USAGE_METADATA.getType();
+  private static final String USAGE_7 = "{\"totalTokenCount\":7}";
 
   private InvocationContext invocationContext;
   private Session session;
@@ -101,6 +116,143 @@ public final class ResponseConverterTest {
     return new TaskUpdateEvent(
         testTask().status(status).build(),
         testTaskStatusUpdateEvent().isFinal(isFinal).status(status).build());
+  }
+
+  private static final String PEER_URI = "gs://peer-artifacts/app/report.pdf";
+  // Admitted by the default policy but not by ALLOW_PEER, so the two paths differ.
+  private static final String OTHER_URI = "gs://elsewhere/app/report.pdf";
+  private static final A2APartConverter ALLOW_PEER =
+      PartConverter.defaultConverter(FileUriPolicy.allowPrefixes("gs://peer-artifacts/"));
+
+  private static FilePart peerFilePart() {
+    return filePart(PEER_URI);
+  }
+
+  private static FilePart filePart(String uri) {
+    return new FilePart(new FileWithUri("application/pdf", "report.pdf", uri));
+  }
+
+  private static ImmutableList<String> fileUris(Event event) {
+    return event.content().flatMap(Content::parts).orElse(ImmutableList.of()).stream()
+        .flatMap(part -> part.fileData().flatMap(FileData::fileUri).stream())
+        .collect(toImmutableList());
+  }
+
+  @Test
+  public void clientEventToEvent_withConverter_appliesItToEveryEventKind() {
+    ImmutableList<io.a2a.spec.Part<?>> parts =
+        ImmutableList.of(peerFilePart(), filePart(OTHER_URI));
+    Message message =
+        new Message.Builder().messageId("msg-1").role(Message.Role.AGENT).parts(parts).build();
+    Artifact artifact = new Artifact.Builder().artifactId("artifact-1").parts(parts).build();
+    Task task =
+        testTask()
+            .status(new TaskStatus(TaskState.COMPLETED))
+            .artifacts(ImmutableList.of(artifact))
+            .build();
+    Task taskWithStatusMessage =
+        testTask()
+            .status(
+                new TaskStatus(
+                    TaskState.COMPLETED,
+                    new Message.Builder()
+                        .messageId("status-1")
+                        .role(Message.Role.AGENT)
+                        .parts(parts)
+                        .build(),
+                    null))
+            .build();
+    TaskUpdateEvent statusUpdate =
+        statusUpdateEvent(TaskState.COMPLETED, true, peerFilePart(), filePart(OTHER_URI));
+    TaskUpdateEvent artifactUpdate =
+        new TaskUpdateEvent(
+            task,
+            new TaskArtifactUpdateEvent.Builder()
+                .lastChunk(true)
+                .contextId("context-1")
+                .artifact(artifact)
+                .taskId("task-id-1")
+                .build());
+    ImmutableList<ClientEvent> events =
+        ImmutableList.of(
+            new MessageEvent(message),
+            new TaskEvent(task),
+            new TaskEvent(taskWithStatusMessage),
+            statusUpdate,
+            artifactUpdate);
+
+    for (ClientEvent clientEvent : events) {
+      Event withDefault =
+          ResponseConverter.clientEventToEvent(clientEvent, invocationContext).get();
+      Event withConverter =
+          ResponseConverter.clientEventToEvent(clientEvent, invocationContext, ALLOW_PEER).get();
+
+      assertWithMessage("default, %s", clientEvent.getClass().getSimpleName())
+          .that(fileUris(withDefault))
+          .containsExactly(PEER_URI, OTHER_URI);
+      assertWithMessage("converter, %s", clientEvent.getClass().getSimpleName())
+          .that(fileUris(withConverter))
+          .containsExactly(PEER_URI);
+    }
+  }
+
+  @Test
+  public void messageToEvent_pendingWithConverter_marksConvertedPartsAsThoughts() {
+    Message message =
+        new Message.Builder()
+            .messageId("msg-1")
+            .role(Message.Role.AGENT)
+            .parts(ImmutableList.of(peerFilePart(), filePart(OTHER_URI)))
+            .build();
+
+    Event event =
+        ResponseConverter.messageToEvent(
+            message, invocationContext, /* isPending= */ true, ALLOW_PEER);
+
+    ImmutableList<com.google.genai.types.Part> parts =
+        ImmutableList.copyOf(event.content().get().parts().get());
+    assertThat(fileUris(event)).containsExactly(PEER_URI);
+    assertThat(parts.get(1).text().get()).contains("file reference not loaded");
+    assertThat(parts.stream().allMatch(part -> part.thought().orElse(false))).isTrue();
+  }
+
+  @Test
+  public void artifactToEvent_withConverterReturningSeveralParts_keepsAllAndTracksLongRunning() {
+    DataPart call =
+        new DataPart(
+            ImmutableMap.of("name", "approve", "id", "call-1", "args", ImmutableMap.of()),
+            ImmutableMap.of(
+                A2AMetadataKey.TYPE.getType(),
+                A2ADataPartMetadataType.FUNCTION_CALL.getType(),
+                A2AMetadataKey.IS_LONG_RUNNING.getType(),
+                true));
+    A2APartConverter duplicate =
+        a2aPart -> {
+          com.google.genai.types.Part converted =
+              PartConverter.defaultConverter(FileUriPolicy.defaultPolicy()).convert(a2aPart).get(0);
+          return ImmutableList.of(converted, converted);
+        };
+    Artifact artifact =
+        new Artifact.Builder().artifactId("artifact-1").parts(ImmutableList.of(call)).build();
+
+    Event event = ResponseConverter.artifactToEvent(artifact, invocationContext, duplicate);
+
+    assertThat(event.content().get().parts().get()).hasSize(2);
+    assertThat(event.longRunningToolIds()).hasValue(ImmutableSet.of("call-1"));
+  }
+
+  @Test
+  public void messageToEvent_withNullConverter_throws() {
+    Message message =
+        new Message.Builder()
+            .messageId("msg-1")
+            .role(Message.Role.AGENT)
+            .parts(ImmutableList.of(new TextPart("hi")))
+            .build();
+
+    assertThrows(
+        NullPointerException.class,
+        () -> ResponseConverter.messageToEvent(message, invocationContext, null));
   }
 
   @Test
@@ -263,6 +415,60 @@ public final class ResponseConverterTest {
   }
 
   @Test
+  public void messageToEvent_withBareStringErrorCode_readsIt() {
+    // As ADK Python and Go send it.
+    Message a2aMessage =
+        agentMessage()
+            .metadata(ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), "SAFETY"))
+            .build();
+
+    Event event = ResponseConverter.messageToEvent(a2aMessage, invocationContext);
+
+    assertThat(event.errorCode()).hasValue(new FinishReason(FinishReason.Known.SAFETY));
+  }
+
+  @Test
+  public void messageToEvent_withJsonStringErrorCode_readsIt() {
+    Message a2aMessage =
+        agentMessage()
+            .metadata(ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), "\"SAFETY\""))
+            .build();
+
+    Event event = ResponseConverter.messageToEvent(a2aMessage, invocationContext);
+
+    assertThat(event.errorCode()).hasValue(new FinishReason(FinishReason.Known.SAFETY));
+  }
+
+  @Test
+  public void messageToEvent_withEmptyErrorCode_readsNone() {
+    for (String empty : ImmutableList.of("", "\"\"")) {
+      Message a2aMessage =
+          agentMessage()
+              .metadata(ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), empty))
+              .build();
+
+      Event event = ResponseConverter.messageToEvent(a2aMessage, invocationContext);
+
+      assertWithMessage(empty).that(event.errorCode()).isEmpty();
+    }
+  }
+
+  @Test
+  public void messageToEvent_withErrorCodeNotAJsonString_readsTextAsIs() {
+    // Text that is not a JSON string, such as a numeric code Go sends.
+    for (String text : ImmutableList.of("418", "{}", "  ")) {
+      Message a2aMessage =
+          agentMessage()
+              .metadata(ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), text))
+              .build();
+
+      Event event = ResponseConverter.messageToEvent(a2aMessage, invocationContext);
+
+      assertWithMessage(text).that(event.errorCode()).hasValue(new FinishReason(text));
+    }
+  }
+
+  @Test
   public void taskToEvent_withMalformedMetadata_dropsFieldsAndConverts() {
     Message statusMessage =
         new Message.Builder()
@@ -279,7 +485,7 @@ public final class ResponseConverterTest {
                     A2AMetadataKey.GROUNDING_METADATA.getType(), "not-valid-json",
                     A2AMetadataKey.USAGE_METADATA.getType(), "not-valid-json",
                     A2AMetadataKey.CUSTOM_METADATA.getType(), "not-valid-json",
-                    A2AMetadataKey.ERROR_CODE.getType(), "not-valid-json"))
+                    A2AMetadataKey.ERROR_CODE.getType(), ImmutableMap.of()))
             .build();
 
     Event event = ResponseConverter.taskToEvent(task, invocationContext);
@@ -349,17 +555,95 @@ public final class ResponseConverterTest {
   }
 
   @Test
-  public void messageToEvent_withMissingTaskId_returnsEvent() {
+  public void messageToEvent_withTaskIdOnly_recordsTaskId() {
+    Event event =
+        ResponseConverter.messageToEvent(
+            agentMessage().taskId("task-1").build(), invocationContext);
+
+    assertThat(event.customMetadata().get())
+        .containsExactly(customMetadata("a2a:task_id", "task-1"));
+  }
+
+  @Test
+  public void messageToEvent_withoutTaskId_recordsContextIdAndMetadata() {
     Message a2aMessage =
-        new Message.Builder()
-            .messageId("msg-1")
-            .role(Message.Role.USER)
-            .taskId("task-1")
-            .parts(ImmutableList.of(new TextPart("test-message")))
+        agentMessage()
+            .contextId("context-1")
+            .metadata(
+                ImmutableMap.<String, Object>builder()
+                    .putAll(forwardedMetadata(customMetadata("k", "v")))
+                    .put(A2AMetadataKey.ERROR_CODE.getType(), "\"SAFETY\"")
+                    .buildOrThrow())
             .build();
+
     Event event = ResponseConverter.messageToEvent(a2aMessage, invocationContext);
-    assertThat(event).isNotNull();
+
+    assertThat(event.customMetadata().get())
+        .containsExactly(customMetadata("a2a:context_id", "context-1"), customMetadata("k", "v"))
+        .inOrder();
+    assertThat(event.errorCode()).hasValue(new FinishReason(FinishReason.Known.SAFETY));
+  }
+
+  @Test
+  public void messageToEvent_withoutIdsButForwardedIds_recordsNoIds() {
+    Message a2aMessage =
+        agentMessage()
+            .metadata(
+                forwardedMetadata(
+                    customMetadata("a2a:task_id", "inner-task"),
+                    customMetadata("a2a:context_id", "inner-context"),
+                    customMetadata("adk_task_id", "legacy-task"),
+                    customMetadata("adk_context_id", "legacy-context"),
+                    customMetadata("k", "v")))
+            .build();
+
+    Event event = ResponseConverter.messageToEvent(a2aMessage, invocationContext);
+
+    assertThat(event.customMetadata().get()).containsExactly(customMetadata("k", "v"));
+  }
+
+  @Test
+  public void messageToEvent_withNullForwardedEntry_dropsIt() {
+    Message a2aMessage =
+        agentMessage()
+            .contextId("context-1")
+            .metadata(
+                ImmutableMap.of(
+                    A2AMetadataKey.CUSTOM_METADATA.getType(),
+                    "[null," + customMetadata("k", "v").toJson() + "]"))
+            .build();
+
+    Event event = ResponseConverter.messageToEvent(a2aMessage, invocationContext);
+
+    assertThat(event.customMetadata().get())
+        .containsExactly(customMetadata("a2a:context_id", "context-1"), customMetadata("k", "v"))
+        .inOrder();
+  }
+
+  @Test
+  public void messageToEvent_withoutIdsOrMetadata_recordsNoMetadata() {
+    Event event = ResponseConverter.messageToEvent(agentMessage().build(), invocationContext);
+
     assertThat(event.customMetadata()).isEmpty();
+  }
+
+  @Test
+  public void taskToEvent_withForwardedIds_keepsOnlyItsOwnIds() {
+    Task task =
+        testTask()
+            .status(new TaskStatus(TaskState.COMPLETED, null, null))
+            .metadata(
+                forwardedMetadata(
+                    customMetadata("a2a:task_id", "inner-task"),
+                    customMetadata("a2a:context_id", "inner-context")))
+            .build();
+
+    Event event = ResponseConverter.taskToEvent(task, invocationContext);
+
+    assertThat(event.customMetadata().get())
+        .containsExactly(
+            customMetadata("a2a:task_id", "task-1"), customMetadata("a2a:context_id", "context-1"))
+        .inOrder();
   }
 
   @Test
@@ -553,6 +837,23 @@ public final class ResponseConverterTest {
   }
 
   @Test
+  public void messageToEvent_withRejectedFileUri_throwsInsteadOfSkipping() {
+    Message a2aMessage =
+        new Message.Builder()
+            .messageId("msg-1")
+            .role(Message.Role.AGENT)
+            .parts(ImmutableList.of(new TextPart("before"), peerFilePart()))
+            .build();
+    A2APartConverter reject =
+        PartConverter.defaultConverter(
+            FileUriPolicy.builder().onDisallowed(FileUriPolicy.DisallowedAction.REJECT).build());
+
+    assertThrows(
+        DisallowedFileUriException.class,
+        () -> ResponseConverter.messageToEvent(a2aMessage, invocationContext, reject));
+  }
+
+  @Test
   public void messageToEvent_withNullPart_skipsIt() {
     // A peer can send a null element in "parts"; the v0.3 Message keeps the list as given.
     Message a2aMessage =
@@ -583,6 +884,21 @@ public final class ResponseConverterTest {
             optionalEvent.get().content().get().parts().get().stream()
                 .map(p -> p.text().orElse(null)))
         .containsExactly("thought-1");
+  }
+
+  @Test
+  public void clientEventToEvent_withOnlyUnconvertibleMessagePartAndErrorCode_keepsEvent() {
+    Message a2aMessage =
+        agentMessage()
+            .parts(ImmutableList.of(invalidBase64Part()))
+            .metadata(ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), "\"SAFETY\""))
+            .build();
+
+    Optional<Event> optionalEvent =
+        ResponseConverter.clientEventToEvent(new MessageEvent(a2aMessage), invocationContext);
+
+    assertThat(optionalEvent.flatMap(Event::errorCode))
+        .hasValue(new FinishReason(FinishReason.Known.SAFETY));
   }
 
   @Test
@@ -806,6 +1122,431 @@ public final class ResponseConverterTest {
   }
 
   @Test
+  public void clientEventToEvent_withMetadataOnStatusMessage_readsIt() {
+    // ADK Python writes the error code on the status message and its invocation on the update.
+    Message statusMessage =
+        agentMessage()
+            .metadata(ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), "SAFETY"))
+            .build();
+    TaskStatus status = new TaskStatus(TaskState.COMPLETED, statusMessage, null);
+    TaskStatusUpdateEvent updateEvent =
+        new TaskStatusUpdateEvent("task-id-1", status, "context-1", true, INVOCATION_METADATA);
+    TaskUpdateEvent event = new TaskUpdateEvent(testTask().status(status).build(), updateEvent);
+
+    Optional<Event> optionalEvent = ResponseConverter.clientEventToEvent(event, invocationContext);
+
+    assertThat(optionalEvent.flatMap(Event::errorCode))
+        .hasValue(new FinishReason(FinishReason.Known.SAFETY));
+  }
+
+  @Test
+  public void clientEventToEvent_withMetadataOnArtifact_readsIt() {
+    Artifact artifact =
+        artifact("artifact-1", ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), "SAFETY"));
+    TaskArtifactUpdateEvent updateEvent =
+        new TaskArtifactUpdateEvent.Builder()
+            .lastChunk(true)
+            .contextId("context-1")
+            .artifact(artifact)
+            .taskId("task-1")
+            .metadata(INVOCATION_METADATA)
+            .build();
+    TaskUpdateEvent event =
+        new TaskUpdateEvent(
+            testTask().status(new TaskStatus(TaskState.WORKING)).build(), updateEvent);
+
+    Optional<Event> optionalEvent = ResponseConverter.clientEventToEvent(event, invocationContext);
+
+    assertThat(optionalEvent.flatMap(Event::errorCode))
+        .hasValue(new FinishReason(FinishReason.Known.SAFETY));
+  }
+
+  @Test
+  public void clientEventToEvent_withMetadataOnUpdateAndArtifact_prefersArtifactAndFillsInKeys() {
+    Artifact artifact =
+        artifact("artifact-1", ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), "SAFETY"));
+    TaskArtifactUpdateEvent updateEvent =
+        new TaskArtifactUpdateEvent.Builder()
+            .lastChunk(true)
+            .contextId("context-1")
+            .artifact(artifact)
+            .taskId("task-1")
+            .metadata(
+                ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), "MAX_TOKENS", USAGE, USAGE_7))
+            .build();
+    TaskUpdateEvent event =
+        new TaskUpdateEvent(
+            testTask().status(new TaskStatus(TaskState.WORKING)).build(), updateEvent);
+
+    Event result = ResponseConverter.clientEventToEvent(event, invocationContext).orElseThrow();
+
+    assertThat(result.errorCode()).hasValue(new FinishReason(FinishReason.Known.SAFETY));
+    assertThat(totalTokens(result)).hasValue(7);
+  }
+
+  @Test
+  public void clientEventToEvent_withMetadataOnUpdateAndStatusMessage_prefersStatusMessage() {
+    Message statusMessage =
+        agentMessage()
+            .metadata(ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), "SAFETY"))
+            .build();
+    TaskStatus status = new TaskStatus(TaskState.COMPLETED, statusMessage, null);
+    TaskStatusUpdateEvent updateEvent =
+        new TaskStatusUpdateEvent(
+            "task-id-1",
+            status,
+            "context-1",
+            true,
+            ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), "MAX_TOKENS"));
+    TaskUpdateEvent event = new TaskUpdateEvent(testTask().status(status).build(), updateEvent);
+
+    Optional<Event> optionalEvent = ResponseConverter.clientEventToEvent(event, invocationContext);
+
+    assertThat(optionalEvent.flatMap(Event::errorCode))
+        .hasValue(new FinishReason(FinishReason.Known.SAFETY));
+  }
+
+  @Test
+  public void clientEventToEvent_withNullKeyOnStatusMessage_keepsUpdatesKey() {
+    Map<String, Object> messageMetadata = new HashMap<>();
+    messageMetadata.put(A2AMetadataKey.ERROR_CODE.getType(), null);
+    Message statusMessage = agentMessage().metadata(messageMetadata).build();
+    TaskStatus status = new TaskStatus(TaskState.COMPLETED, statusMessage, null);
+    TaskStatusUpdateEvent updateEvent =
+        new TaskStatusUpdateEvent(
+            "task-id-1",
+            status,
+            "context-1",
+            true,
+            ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), "SAFETY"));
+    TaskUpdateEvent event = new TaskUpdateEvent(testTask().status(status).build(), updateEvent);
+
+    Optional<Event> optionalEvent = ResponseConverter.clientEventToEvent(event, invocationContext);
+
+    assertThat(optionalEvent.flatMap(Event::errorCode))
+        .hasValue(new FinishReason(FinishReason.Known.SAFETY));
+  }
+
+  @Test
+  public void clientEventToEvent_withMetadataOnStatusMessageOfWorkingUpdate_readsIt() {
+    Message statusMessage = agentMessage().metadata(ImmutableMap.of(USAGE, USAGE_7)).build();
+    TaskStatus status = new TaskStatus(TaskState.WORKING, statusMessage, null);
+    TaskStatusUpdateEvent updateEvent =
+        new TaskStatusUpdateEvent("task-id-1", status, "context-1", false, INVOCATION_METADATA);
+    TaskUpdateEvent event = new TaskUpdateEvent(testTask().status(status).build(), updateEvent);
+
+    Event result = ResponseConverter.clientEventToEvent(event, invocationContext).orElseThrow();
+
+    assertThat(result.turnComplete().orElse(false)).isFalse();
+    assertThat(totalTokens(result)).hasValue(7);
+  }
+
+  @Test
+  public void taskToEvent_withMetadataOnArtifactAndStatusMessage_readsOnlyArtifact() {
+    Task task =
+        testTask()
+            .status(
+                new TaskStatus(
+                    TaskState.COMPLETED,
+                    agentMessage()
+                        .metadata(
+                            ImmutableMap.of(
+                                A2AMetadataKey.ERROR_CODE.getType(), "MAX_TOKENS", USAGE, USAGE_7))
+                        .build(),
+                    null))
+            .artifacts(
+                ImmutableList.of(
+                    artifact(
+                        "artifact-1",
+                        ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), "SAFETY"))))
+            .metadata(INVOCATION_METADATA)
+            .build();
+
+    Event result = ResponseConverter.taskToEvent(task, invocationContext);
+
+    assertThat(result.errorCode()).hasValue(new FinishReason(FinishReason.Known.SAFETY));
+    assertThat(result.usageMetadata()).isEmpty();
+  }
+
+  @Test
+  public void taskToEvent_withMultipleArtifacts_takesFirstThatSetsAField() {
+    Task task =
+        testTask()
+            .status(new TaskStatus(TaskState.COMPLETED))
+            .artifacts(
+                ImmutableList.of(
+                    artifact("artifact-1", INVOCATION_METADATA),
+                    artifact(
+                        "artifact-2",
+                        ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), "SAFETY")),
+                    artifact(
+                        "artifact-3",
+                        ImmutableMap.of(
+                            A2AMetadataKey.ERROR_CODE.getType(), "MAX_TOKENS", USAGE, USAGE_7))))
+            .build();
+
+    Event result = ResponseConverter.taskToEvent(task, invocationContext);
+
+    assertThat(result.errorCode()).hasValue(new FinishReason(FinishReason.Known.SAFETY));
+    assertThat(result.usageMetadata()).isEmpty();
+  }
+
+  @Test
+  public void taskToEvent_withArtifactWithoutEventFields_readsStatusMessage() {
+    Task task =
+        testTask()
+            .status(
+                new TaskStatus(
+                    TaskState.FAILED,
+                    agentMessage()
+                        .parts(ImmutableList.of(new TextPart("Blocked by safety")))
+                        .metadata(ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), "SAFETY"))
+                        .build(),
+                    null))
+            .artifacts(ImmutableList.of(artifact("artifact-1", INVOCATION_METADATA)))
+            .build();
+
+    Event result = ResponseConverter.taskToEvent(task, invocationContext);
+
+    assertThat(result.errorCode()).hasValue(new FinishReason(FinishReason.Known.SAFETY));
+    assertThat(result.errorMessage()).hasValue("Blocked by safety");
+  }
+
+  @Test
+  public void taskToEvent_withMetadataOnTaskAndStatusMessage_fillsInMissingKeys() {
+    Task task =
+        testTask()
+            .status(
+                new TaskStatus(
+                    TaskState.COMPLETED,
+                    agentMessage()
+                        .metadata(ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), "SAFETY"))
+                        .build(),
+                    null))
+            .metadata(
+                ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), "MAX_TOKENS", USAGE, USAGE_7))
+            .build();
+
+    Event result = ResponseConverter.taskToEvent(task, invocationContext);
+
+    assertThat(result.errorCode()).hasValue(new FinishReason(FinishReason.Known.SAFETY));
+    assertThat(totalTokens(result)).hasValue(7);
+  }
+
+  @Test
+  public void taskToEvent_withUnparseableFieldOnFirstArtifact_takesNextArtifact() {
+    Task task =
+        testTask()
+            .status(new TaskStatus(TaskState.COMPLETED))
+            .artifacts(
+                ImmutableList.of(
+                    artifact("artifact-1", ImmutableMap.of(USAGE, "not json")),
+                    artifact(
+                        "artifact-2",
+                        ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), "SAFETY"))))
+            .build();
+
+    Event result = ResponseConverter.taskToEvent(task, invocationContext);
+
+    assertThat(result.errorCode()).hasValue(new FinishReason(FinishReason.Known.SAFETY));
+  }
+
+  @Test
+  public void taskToEvent_withCitationOnFirstArtifact_skipsLaterArtifacts() {
+    Task task =
+        testTask()
+            .status(new TaskStatus(TaskState.COMPLETED))
+            .artifacts(
+                ImmutableList.of(
+                    artifact(
+                        "artifact-1",
+                        ImmutableMap.of(
+                            "adk_citation_metadata",
+                            ImmutableMap.of("citations", ImmutableList.of()))),
+                    artifact(
+                        "artifact-2",
+                        ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), "SAFETY"))))
+            .build();
+
+    Event result = ResponseConverter.taskToEvent(task, invocationContext);
+
+    assertThat(result.errorCode()).isEmpty();
+  }
+
+  @Test
+  public void taskToEvent_withOnlyJavaCustomMetadataOnFirstArtifact_readsIt() {
+    String customMetadataJson =
+        "[" + CustomMetadata.builder().key("topic").stringValue("weather").build().toJson() + "]";
+    Task task =
+        testTask()
+            .status(new TaskStatus(TaskState.COMPLETED))
+            .artifacts(
+                ImmutableList.of(
+                    artifact(
+                        "artifact-1",
+                        ImmutableMap.of(
+                            A2AMetadataKey.CUSTOM_METADATA.getType(), customMetadataJson)),
+                    artifact(
+                        "artifact-2",
+                        ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), "SAFETY"))))
+            .build();
+
+    Event result = ResponseConverter.taskToEvent(task, invocationContext);
+
+    assertThat(result.errorCode()).isEmpty();
+    assertThat(
+            result.customMetadata().orElse(ImmutableList.of()).stream()
+                .map(entry -> entry.key().orElse("")))
+        .contains("topic");
+  }
+
+  @Test
+  public void taskToEvent_withEmptyCustomMetadataListOnFirstArtifact_takesNextArtifact() {
+    Task task =
+        testTask()
+            .status(new TaskStatus(TaskState.COMPLETED))
+            .artifacts(
+                ImmutableList.of(
+                    artifact(
+                        "artifact-1",
+                        ImmutableMap.of(A2AMetadataKey.CUSTOM_METADATA.getType(), "[]")),
+                    artifact(
+                        "artifact-2",
+                        ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), "SAFETY"))))
+            .build();
+
+    Event result = ResponseConverter.taskToEvent(task, invocationContext);
+
+    assertThat(result.errorCode()).hasValue(new FinishReason(FinishReason.Known.SAFETY));
+  }
+
+  @Test
+  public void taskToEvent_withNullMetadataOnFirstArtifact_takesNextArtifact() {
+    Task task =
+        testTask()
+            .status(new TaskStatus(TaskState.COMPLETED))
+            .artifacts(
+                ImmutableList.of(
+                    new Artifact.Builder()
+                        .artifactId("artifact-1")
+                        .parts(ImmutableList.of(new TextPart("Answer")))
+                        .build(),
+                    artifact(
+                        "artifact-2",
+                        ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), "SAFETY"))))
+            .build();
+
+    Event result = ResponseConverter.taskToEvent(task, invocationContext);
+
+    assertThat(result.errorCode()).hasValue(new FinishReason(FinishReason.Known.SAFETY));
+  }
+
+  @Test
+  public void taskToEvent_withJsonStringUsageOnFirstArtifact_skipsLaterArtifacts() {
+    Task task =
+        testTask()
+            .status(new TaskStatus(TaskState.COMPLETED))
+            .artifacts(
+                ImmutableList.of(
+                    artifact("artifact-1", ImmutableMap.of(USAGE, USAGE_7)),
+                    artifact(
+                        "artifact-2",
+                        ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), "SAFETY"))))
+            .build();
+
+    Event result = ResponseConverter.taskToEvent(task, invocationContext);
+
+    assertThat(totalTokens(result)).hasValue(7);
+    assertThat(result.errorCode()).isEmpty();
+  }
+
+  @Test
+  public void taskToEvent_withJsonNullErrorCodeOnFirstArtifact_takesNextArtifact() {
+    Task task =
+        testTask()
+            .status(new TaskStatus(TaskState.COMPLETED))
+            .artifacts(
+                ImmutableList.of(
+                    artifact(
+                        "artifact-1", ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), "null")),
+                    artifact(
+                        "artifact-2",
+                        ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), "SAFETY"))))
+            .build();
+
+    Event result = ResponseConverter.taskToEvent(task, invocationContext);
+
+    assertThat(result.errorCode()).hasValue(new FinishReason(FinishReason.Known.SAFETY));
+  }
+
+  @Test
+  public void taskToEvent_withGroundingOnFirstArtifact_skipsLaterArtifacts() {
+    Task task =
+        testTask()
+            .status(new TaskStatus(TaskState.COMPLETED))
+            .artifacts(
+                ImmutableList.of(
+                    artifact(
+                        "artifact-1",
+                        ImmutableMap.of(
+                            A2AMetadataKey.GROUNDING_METADATA.getType(),
+                            ImmutableMap.of("webSearchQueries", ImmutableList.of("weather")))),
+                    artifact(
+                        "artifact-2",
+                        ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), "SAFETY"))))
+            .build();
+
+    Event result = ResponseConverter.taskToEvent(task, invocationContext);
+
+    assertThat(result.groundingMetadata()).isPresent();
+    assertThat(result.errorCode()).isEmpty();
+  }
+
+  @Test
+  public void taskToEvent_withCustomMetadataMapFromAdkPython_readsOtherFields() {
+    // ADK Python sends custom metadata as a map, which ADK Java's custom metadata list cannot hold.
+    Task task =
+        testTask()
+            .status(new TaskStatus(TaskState.COMPLETED))
+            .artifacts(
+                ImmutableList.of(
+                    artifact(
+                        "artifact-1",
+                        ImmutableMap.of(
+                            A2AMetadataKey.CUSTOM_METADATA.getType(),
+                            ImmutableMap.of("topic", "weather"),
+                            A2AMetadataKey.ERROR_CODE.getType(),
+                            "SAFETY"))))
+            .build();
+
+    Event result = ResponseConverter.taskToEvent(task, invocationContext);
+
+    assertThat(result.errorCode()).hasValue(new FinishReason(FinishReason.Known.SAFETY));
+    assertThat(
+            result.customMetadata().orElse(ImmutableList.of()).stream()
+                .map(entry -> entry.key().orElse("")))
+        .containsExactly("a2a:task_id", "a2a:context_id");
+  }
+
+  @Test
+  public void clientEventToEvent_withMetadataOnUpdateAndStatusMessage_fillsInMissingKeys() {
+    Message statusMessage =
+        agentMessage()
+            .metadata(ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), "SAFETY"))
+            .build();
+    TaskStatus status = new TaskStatus(TaskState.COMPLETED, statusMessage, null);
+    TaskStatusUpdateEvent updateEvent =
+        new TaskStatusUpdateEvent(
+            "task-id-1", status, "context-1", true, ImmutableMap.of(USAGE, USAGE_7));
+    TaskUpdateEvent event = new TaskUpdateEvent(testTask().status(status).build(), updateEvent);
+
+    Event result = ResponseConverter.clientEventToEvent(event, invocationContext).orElseThrow();
+
+    assertThat(result.errorCode()).hasValue(new FinishReason(FinishReason.Known.SAFETY));
+    assertThat(totalTokens(result)).hasValue(7);
+  }
+
+  @Test
   public void clientEventToEvent_withFinalTaskStatusUpdateEvent_withoutMessage_returnsEvent() {
     TaskStatus status = new TaskStatus(TaskState.COMPLETED, null, null);
     TaskStatusUpdateEvent updateEvent =
@@ -985,6 +1726,19 @@ public final class ResponseConverterTest {
     assertThat(optionalEvent).isEmpty();
   }
 
+  /** An artifact with one text part and {@code metadata}. */
+  private static Artifact artifact(String id, Map<String, Object> metadata) {
+    return new Artifact.Builder()
+        .artifactId(id)
+        .parts(ImmutableList.of(new TextPart("Answer")))
+        .metadata(metadata)
+        .build();
+  }
+
+  private static Optional<Integer> totalTokens(Event event) {
+    return event.usageMetadata().flatMap(GenerateContentResponseUsageMetadata::totalTokenCount);
+  }
+
   /** A file part whose bytes are not valid base64, so {@link PartConverter} cannot convert it. */
   private static FilePart invalidBase64Part() {
     return new FilePart(new FileWithBytes("text/plain", "bad.txt", "!!!"));
@@ -1004,5 +1758,23 @@ public final class ResponseConverterTest {
     protected Flowable<Event> runLiveImpl(InvocationContext invocationContext) {
       return Flowable.empty();
     }
+  }
+
+  private static Message.Builder agentMessage() {
+    return new Message.Builder()
+        .messageId("msg-1")
+        .role(Message.Role.AGENT)
+        .parts(ImmutableList.of(new TextPart("Hello")));
+  }
+
+  private static CustomMetadata customMetadata(String key, String value) {
+    return CustomMetadata.builder().key(key).stringValue(value).build();
+  }
+
+  /** A2A metadata forwarding {@code entries} as the remote agent's custom metadata. */
+  private static ImmutableMap<String, Object> forwardedMetadata(CustomMetadata... entries) {
+    String json =
+        Arrays.stream(entries).map(CustomMetadata::toJson).collect(joining(",", "[", "]"));
+    return ImmutableMap.of(A2AMetadataKey.CUSTOM_METADATA.getType(), json);
   }
 }

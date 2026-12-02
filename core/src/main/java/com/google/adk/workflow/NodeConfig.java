@@ -18,6 +18,7 @@ package com.google.adk.workflow;
 
 import static com.google.common.base.Preconditions.checkArgument;
 
+import com.google.adk.agents.Context;
 import com.google.adk.annotations.Experimental;
 import com.google.auto.value.AutoValue;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
@@ -30,12 +31,23 @@ import org.jspecify.annotations.Nullable;
 @AutoValue
 public abstract class NodeConfig {
 
-  /** Returns how the node is retried when it fails; empty does not retry. */
+  /**
+   * Returns how the node is retried when it fails; empty does not retry. A retried workflow replays
+   * its nodes that finished and left an event in the session, and reruns the others. A failure that
+   * a node passes on unchanged from a child it runs with {@link Context#runNode} is not retried;
+   * give the child a retry policy of its own instead.
+   */
   public abstract Optional<RetryConfig> retryConfig();
 
   /**
-   * Returns how long an attempt may run before it is cancelled and treated as a failure; empty
-   * imposes no limit.
+   * Returns how long an attempt may run before it is canceled and fails with a {@link
+   * NodeTimeoutException}; empty imposes no limit. The timeout cancels the attempt and fails it
+   * once the {@link FunctionNode} bodies, the {@link ToolNodes} tool calls that block in {@code
+   * runAsync} or as they are subscribed, and the {@code Context.runNode} children it started have
+   * stopped, so a body that ignores the interrupt, or such a tool call, delays the failure and any
+   * retry. The limit also covers the wait for work a body left running when it returned, so a node
+   * can time out after it sent its output. An {@code LlmAgent} node's own tool calls are not waited
+   * for.
    */
   public abstract Optional<Duration> timeout();
 

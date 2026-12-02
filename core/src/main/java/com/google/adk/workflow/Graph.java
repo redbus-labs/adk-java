@@ -24,15 +24,17 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
+import com.google.genai.types.Schema;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * A workflow graph. Its nodes are the ones its edges connect, each listed once, in the order the
- * edges first mention them, so scheduling is deterministic.
+ * A validated workflow graph. Its nodes are the ones its edges connect, each listed once, in the
+ * order the edges first mention them, so scheduling is deterministic.
  */
 @Experimental
 final class Graph {
@@ -55,7 +57,13 @@ final class Graph {
     this.terminalNodeNames = terminalNodeNames;
   }
 
-  /** Builds the graph that {@code edges} describe. */
+  /**
+   * Builds and validates the graph that {@code edges} describe.
+   *
+   * @throws IllegalArgumentException if a node's name is empty or contains {@code /}, {@code @}, or
+   *     {@code .}
+   * @throws GraphValidationException if the graph is malformed
+   */
   static Graph of(List<Edge> edges) {
     ImmutableList<Edge> edgeList = ImmutableList.copyOf(edges);
     // Edges reuse a node by passing the same instance, so deduplicate by identity.
@@ -69,8 +77,14 @@ final class Graph {
       }
     }
     ImmutableList<Node> nodes = nodeList.build();
+    // The scheduler starts graph nodes without a name check, so check every one here.
+    for (Node node : nodes) {
+      NodeNames.validate(node.name());
+    }
+    GraphValidation.validate(nodes, edgeList);
+    checkEdgeSchemas(edgeList);
     ImmutableMap<String, Node> nodesByName =
-        nodes.stream().collect(toImmutableMap(Node::name, node -> node, (first, last) -> last));
+        nodes.stream().collect(toImmutableMap(Node::name, node -> node));
     ImmutableSet<String> sourceNames =
         edgeList.stream().map(edge -> edge.from().name()).collect(toImmutableSet());
     ImmutableSet<String> terminalNodeNames =
@@ -79,6 +93,49 @@ final class Graph {
             .filter(name -> !name.equals(Start.NAME) && !sourceNames.contains(name))
             .collect(toImmutableSet());
     return new Graph(nodes, edgeList, nodesByName, terminalNodeNames);
+  }
+
+  /**
+   * Throws unless the output schema of each edge's source fits the input schema of its target, when
+   * both are set. Each object that lists properties in a schema the target inferred is closed.
+   */
+  private static void checkEdgeSchemas(List<Edge> edges) {
+    for (Edge edge : edges) {
+      FunctionNode<?, ?> function = edge.to() instanceof FunctionNode<?, ?> node ? node : null;
+      Optional<Schema> output = edge.from().outputSchema();
+      Optional<Schema> input =
+          function != null ? function.edgeInputSchema() : edge.to().inputSchema();
+      if (output.isEmpty() || input.isEmpty()) {
+        continue;
+      }
+      boolean closed = function != null && function.edgeInputSchemaInferred();
+      if (!SchemaFit.fits(output.get(), input.get(), closed)) {
+        throw new WorkflowConfigurationException(
+            "Schema mismatch on edge "
+                + edge.from().name()
+                + " -> "
+                + edge.to().name()
+                + ". Output schema "
+                + output.get().toJson()
+                + " does not fit input schema "
+                + input.get().toJson()
+                + "."
+                + (function != null
+                        && function.acceptsExtraKeysWithASchema()
+                        && SchemaFit.fits(output.get(), input.get(), /* closed= */ false)
+                    ? extraKeysHint(output.get(), input.get(), edge.from().name())
+                    : ""));
+      }
+    }
+  }
+
+  private static String extraKeysHint(Schema output, Schema input, String producer) {
+    return " The port's type, which the input schema was inferred from, does not read these keys: "
+        + String.join(", ", SchemaFit.extraKeys(output, input))
+        + ". To accept them, set inputSchema on the builder or read the objects as Maps; if a"
+        + " derived getter of "
+        + producer
+        + "'s output writes one, mark it @JsonIgnore.";
   }
 
   ImmutableList<Node> nodes() {

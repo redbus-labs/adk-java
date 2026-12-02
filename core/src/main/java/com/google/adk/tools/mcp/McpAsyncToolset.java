@@ -45,6 +45,10 @@ import reactor.util.retry.RetrySpec;
 /**
  * Connects to a MCP Server, and retrieves MCP Tools into ADK Tools.
  *
+ * <p>Server tools named {@code set_model_response}, {@code transfer_to_agent}, {@code
+ * adk_request_confirmation}, {@code adk_request_credential}, or {@code adk_request_input} are
+ * skipped with a warning, regardless of the tool filter, because ADK reserves these names.
+ *
  * <p>Attributes:
  *
  * <ul>
@@ -63,6 +67,7 @@ public class McpAsyncToolset implements BaseToolset {
   private final McpSessionManager mcpSessionManager;
   private final ObjectMapper objectMapper;
   private final @Nullable Object toolFilter;
+  private final @Nullable CallToolResultMapper callToolResultMapper;
   private final AtomicReference<Mono<List<McpAsyncTool>>> mcpTools = new AtomicReference<>();
 
   public static Builder builder() {
@@ -74,16 +79,17 @@ public class McpAsyncToolset implements BaseToolset {
     private McpSessionManager mcpSessionManager = null;
     private ObjectMapper objectMapper = null;
     private @Nullable Object toolFilter = null;
+    private @Nullable CallToolResultMapper callToolResultMapper = null;
 
     @CanIgnoreReturnValue
     public Builder connectionParams(ServerParameters connectionParams) {
-      this.mcpSessionManager = new McpSessionManager(connectionParams);
+      this.mcpSessionManager = new McpSessionManager(checkNotNull(connectionParams));
       return this;
     }
 
     @CanIgnoreReturnValue
     public Builder connectionParams(SseServerParameters connectionParams) {
-      this.mcpSessionManager = new McpSessionManager(connectionParams);
+      this.mcpSessionManager = new McpSessionManager(checkNotNull(connectionParams));
       return this;
     }
 
@@ -111,12 +117,22 @@ public class McpAsyncToolset implements BaseToolset {
       return this;
     }
 
+    /**
+     * Sets how tools convert MCP call results into their responses. By default they return only the
+     * text content, or an error.
+     */
+    @CanIgnoreReturnValue
+    public Builder callToolResultMapper(@Nullable CallToolResultMapper callToolResultMapper) {
+      this.callToolResultMapper = callToolResultMapper;
+      return this;
+    }
+
     public McpAsyncToolset build() {
       if (objectMapper == null) {
         objectMapper = JsonBaseModel.getMapper();
       }
       checkNotNull(mcpSessionManager, "Connection params must be set");
-      return new McpAsyncToolset(mcpSessionManager, objectMapper, toolFilter);
+      return new McpAsyncToolset(mcpSessionManager, objectMapper, toolFilter, callToolResultMapper);
     }
   }
 
@@ -129,11 +145,20 @@ public class McpAsyncToolset implements BaseToolset {
    */
   McpAsyncToolset(
       McpSessionManager mcpSessionManager, ObjectMapper objectMapper, @Nullable Object toolFilter) {
+    this(mcpSessionManager, objectMapper, toolFilter, /* callToolResultMapper= */ null);
+  }
+
+  private McpAsyncToolset(
+      McpSessionManager mcpSessionManager,
+      ObjectMapper objectMapper,
+      @Nullable Object toolFilter,
+      @Nullable CallToolResultMapper callToolResultMapper) {
     Objects.requireNonNull(mcpSessionManager);
     Objects.requireNonNull(objectMapper);
     this.objectMapper = objectMapper;
     this.mcpSessionManager = mcpSessionManager;
     this.toolFilter = toolFilter;
+    this.callToolResultMapper = callToolResultMapper;
   }
 
   @Override
@@ -143,6 +168,9 @@ public class McpAsyncToolset implements BaseToolset {
         .map(
             tools ->
                 tools.stream()
+                    // Retain the full cached list so close() can release the session even when
+                    // every server tool has a reserved name.
+                    .filter(tool -> McpToolNameFilter.isAllowed(tool.name()))
                     .filter(tool -> isToolSelected(tool, toolFilter, readonlyContext))
                     .toList())
         .onErrorResumeNext(
@@ -195,7 +223,8 @@ public class McpAsyncToolset implements BaseToolset {
                                             tool,
                                             mcpSession, // move mcpSession to McpAsyncTool
                                             this.mcpSessionManager,
-                                            this.objectMapper))
+                                            this.objectMapper,
+                                            this.callToolResultMapper))
                                 .toList()))
         .retryWhen(
             RetrySpec.from(

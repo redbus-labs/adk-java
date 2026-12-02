@@ -21,7 +21,10 @@ import com.google.adk.JsonBaseModel;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.events.Event;
+import com.google.adk.models.BaseLlm;
+import com.google.adk.models.LlmCapabilities;
 import com.google.adk.models.LlmRequest;
+import com.google.adk.models.Model;
 import com.google.adk.tools.SetModelResponseTool;
 import com.google.adk.tools.ToolContext;
 import com.google.adk.utils.ModelNameUtils;
@@ -51,9 +54,11 @@ public final class OutputSchema implements RequestProcessor {
     LlmAgent agent = (LlmAgent) context.agent();
     String modelName = request.model().orElse("");
 
+    // A task node reports its structured output through finish_task instead.
     if (agent.outputSchema().isEmpty()
-        || agent.toolsUnion().isEmpty()
-        || ModelNameUtils.canUseOutputSchemaWithTools(modelName)) {
+        || LlmAgent.runsAsTask(agent, context)
+        || !needsSetModelResponseTool(agent, modelName, context)) {
+
       return Single.just(RequestProcessingResult.create(request, ImmutableList.of()));
     }
 
@@ -75,6 +80,37 @@ public final class OutputSchema implements RequestProcessor {
                               + " final answer in the specified schema format."));
                   return RequestProcessingResult.create(builder.build(), ImmutableList.of());
                 }));
+  }
+
+  /**
+   * Returns true if the agent's output schema needs the set_model_response tool. That is when its
+   * requests declare function tools, counting the transfer_to_agent tool that agent transfer adds,
+   * and its model cannot take a response schema alongside them.
+   */
+  static boolean needsSetModelResponseTool(
+      LlmAgent agent, String modelName, InvocationContext context) {
+    // finish_task is offered only to a task node, so it is no tool anywhere else.
+
+    boolean hasFunctionTools =
+        agent.toolsUnion().stream()
+                .anyMatch(
+                    tool -> LlmAgent.runsAsTask(agent, context) || !LlmAgent.isFinishTaskTool(tool))
+            || !agent.transferTargets(context).isEmpty();
+
+    return hasFunctionTools && !takesOutputSchemaWithTools(agent.resolvedModel(), modelName);
+  }
+
+  /**
+   * Returns the model's {@link LlmCapabilities#outputSchemaAndTools()}. Without a {@link BaseLlm},
+   * or when {@code capabilities()} returns null as a mock does, it falls back to the rule for
+   * {@code modelName}: false for a Gemini 2 name.
+   */
+  private static boolean takesOutputSchemaWithTools(Model model, String modelName) {
+    return model
+        .model()
+        .map(BaseLlm::capabilities)
+        .map(LlmCapabilities::outputSchemaAndTools)
+        .orElseGet(() -> !ModelNameUtils.isGemini2Model(modelName));
   }
 
   /**

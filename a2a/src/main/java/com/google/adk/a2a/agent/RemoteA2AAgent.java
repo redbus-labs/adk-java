@@ -15,6 +15,9 @@
  */
 package com.google.adk.a2a.agent;
 
+import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Strings.emptyToNull;
 import static com.google.common.base.Strings.nullToEmpty;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -22,12 +25,17 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.google.adk.a2a.common.A2AClientError;
 import com.google.adk.a2a.common.A2AMetadata;
+import com.google.adk.a2a.converters.A2APartConverter;
+import com.google.adk.a2a.converters.DisallowedFileUriException;
 import com.google.adk.a2a.converters.EventConverter;
+import com.google.adk.a2a.converters.FileUriPolicy;
+import com.google.adk.a2a.converters.PartConverter;
 import com.google.adk.a2a.converters.ResponseConverter;
 import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.Callbacks;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.events.Event;
+import com.google.adk.sessions.Session;
 import com.google.adk.utils.AgentEnums.AgentOrigin;
 import com.google.common.collect.ImmutableList;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
@@ -84,6 +92,8 @@ public class RemoteA2AAgent extends BaseAgent {
   private final Client a2aClient;
   private String description;
   private final boolean streaming;
+  private final @Nullable A2APartConverter a2aPartConverter;
+  private final FileUriPolicy fileUriPolicy;
 
   // Internal constructor used by builder
   private RemoteA2AAgent(Builder builder) {
@@ -117,6 +127,13 @@ public class RemoteA2AAgent extends BaseAgent {
       this.description = this.agentCard.description();
     }
     this.streaming = builder.streaming && this.agentCard.capabilities().streaming();
+    checkState(
+        builder.fileUriPolicy == null || builder.a2aPartConverter == null,
+        "Set fileUriPolicy or a2aPartConverter, not both; a custom converter can delegate to"
+            + " PartConverter.defaultConverter(policy)");
+    this.a2aPartConverter = builder.a2aPartConverter;
+    this.fileUriPolicy =
+        builder.fileUriPolicy != null ? builder.fileUriPolicy : FileUriPolicy.defaultPolicy();
   }
 
   public static Builder builder() {
@@ -133,6 +150,8 @@ public class RemoteA2AAgent extends BaseAgent {
     private List<Callbacks.BeforeAgentCallback> beforeAgentCallback;
     private List<Callbacks.AfterAgentCallback> afterAgentCallback;
     private boolean streaming;
+    private @Nullable FileUriPolicy fileUriPolicy;
+    private @Nullable A2APartConverter a2aPartConverter;
 
     @CanIgnoreReturnValue
     public Builder streaming(boolean streaming) {
@@ -182,6 +201,31 @@ public class RemoteA2AAgent extends BaseAgent {
       return this;
     }
 
+    /**
+     * Which file URIs from the remote agent may reach the model; unset means {@link
+     * FileUriPolicy#defaultPolicy()}. A part that {@link FileUriPolicy.DisallowedAction#REJECT}
+     * rejects fails the invocation with an {@link A2AClientError}. Exclusive with {@link
+     * #a2aPartConverter(A2APartConverter)}.
+     */
+    @CanIgnoreReturnValue
+    public Builder fileUriPolicy(FileUriPolicy fileUriPolicy) {
+      this.fileUriPolicy = checkNotNull(fileUriPolicy, "fileUriPolicy");
+      return this;
+    }
+
+    /**
+     * Converts each part the remote agent returns, in place of {@link
+     * PartConverter#defaultConverter(FileUriPolicy)} with the policy bound to the invoking session
+     * through {@link FileUriPolicy#forSession}. A part it rejects with a {@link
+     * DisallowedFileUriException} fails the invocation; one it fails to convert for any other
+     * reason is skipped. Exclusive with {@link #fileUriPolicy(FileUriPolicy)}.
+     */
+    @CanIgnoreReturnValue
+    public Builder a2aPartConverter(A2APartConverter a2aPartConverter) {
+      this.a2aPartConverter = checkNotNull(a2aPartConverter, "a2aPartConverter");
+      return this;
+    }
+
     public RemoteA2AAgent build() {
       return new RemoteA2AAgent(this);
     }
@@ -196,34 +240,71 @@ public class RemoteA2AAgent extends BaseAgent {
     return new Message.Builder().messageId(invocationContext.newUuid()).role(role).parts(parts);
   }
 
-  private Message prepareMessage(InvocationContext invocationContext) {
-    Event userCall = EventConverter.findUserFunctionCall(invocationContext.session().events());
-    if (userCall != null) {
-      ImmutableList<io.a2a.spec.Part<?>> parts =
-          EventConverter.contentToParts(userCall.content(), userCall.partial().orElse(false));
-      return newA2AMessage(invocationContext, Message.Role.USER, parts)
-          .taskId(EventConverter.taskId(userCall))
-          .contextId(EventConverter.contextId(userCall))
+  /** Returns the message to send, or null if there are no parts to send. */
+  private @Nullable Message prepareMessage(
+      InvocationContext invocationContext, ImmutableList<Event> events) {
+    // An answer that was all credentials answers no call, so history is sent instead.
+    Event callEvent = EventConverter.findUserFunctionCall(events);
+    if (callEvent != null) {
+      // As in ADK Python, a call that came without ids sends none.
+      return newA2AMessage(invocationContext, Message.Role.USER, EventConverter.answerParts(events))
+          .taskId(emptyToNull(EventConverter.taskId(callEvent)))
+          .contextId(emptyToNull(EventConverter.contextId(callEvent)))
           .build();
     }
-    return newA2AMessage(
-            invocationContext,
-            Message.Role.USER,
-            EventConverter.messagePartsFromContext(invocationContext))
+    ImmutableList<io.a2a.spec.Part<?>> parts =
+        EventConverter.messagePartsFromContext(invocationContext);
+    if (parts.isEmpty()) {
+      return null;
+    }
+    // As in ADK Python, the next turn continues the context of this agent's last remote response.
+    return newA2AMessage(invocationContext, Message.Role.USER, parts)
+        .contextId(emptyToNull(lastRemoteContextId(events)))
         .build();
+  }
+
+  /**
+   * Returns the context ID of this agent's last event that records a remote response or a context
+   * ID, or "". A response that could not be serialized still records its context ID.
+   */
+  private String lastRemoteContextId(ImmutableList<Event> events) {
+    return events.reverse().stream()
+        .filter(event -> event.author().equals(name()))
+        .filter(event -> recordsResponse(event) || !EventConverter.contextId(event).isEmpty())
+        .findFirst()
+        .map(EventConverter::contextId)
+        .orElse("");
+  }
+
+  private static boolean recordsResponse(Event event) {
+    return event.customMetadata().orElse(ImmutableList.of()).stream()
+        .anyMatch(m -> m.key().orElse("").equals(A2AMetadata.Key.RESPONSE.getValue()));
   }
 
   @Override
   protected Flowable<Event> runAsyncImpl(InvocationContext invocationContext) {
-    // Construct A2A Message from the last ADK event
-    List<Event> sessionEvents = invocationContext.session().events();
+    // One snapshot, so the call found and the answer sent come from the same list.
+    ImmutableList<Event> sessionEvents = invocationContext.session().immutableEvents();
 
     if (sessionEvents.isEmpty()) {
       logger.warn("No events in session, cannot send message to remote agent.");
       return Flowable.empty();
     }
 
-    Message originalMessage = prepareMessage(invocationContext);
+    Message originalMessage = prepareMessage(invocationContext, sessionEvents);
+    if (originalMessage == null) {
+      // As in ADK Python, the turn still ends with an event from this agent.
+      logger.warn("No parts to send to remote agent; emitting an empty event.");
+      return Flowable.just(
+          Event.builder()
+              .id(invocationContext.newUuid())
+              .invocationId(invocationContext.invocationId())
+              .author(name())
+              .branch(invocationContext.branch().orElse(null))
+              .content(Content.builder().build())
+              .timestamp(invocationContext.now().toEpochMilli())
+              .build());
+    }
     String requestJson = serializeMessageToJson(originalMessage);
 
     return Flowable.create(
@@ -234,13 +315,28 @@ public class RemoteA2AAgent extends BaseAgent {
                   invocationContext,
                   requestJson,
                   name(),
-                  /* subscribeThread= */ Thread.currentThread());
+                  /* subscribeThread= */ Thread.currentThread(),
+                  partConverter(invocationContext));
           ImmutableList<BiConsumer<ClientEvent, AgentCard>> consumers =
               ImmutableList.of(handler::handleEvent);
           handler.dispatchSynchronously(
               () -> a2aClient.sendMessage(originalMessage, consumers, handler::handleError, null));
         },
         BackpressureStrategy.BUFFER);
+  }
+
+  /** The converter for the remote agent's replies, which arrive in the invoking session. */
+  private A2APartConverter partConverter(InvocationContext invocationContext) {
+    if (a2aPartConverter != null) {
+      return a2aPartConverter;
+    }
+    Session session = invocationContext.session();
+    // A session built by hand may lack an app or user; its replies then admit no own artifacts.
+    if (session.appName() == null || session.userId() == null) {
+      return PartConverter.defaultConverter(fileUriPolicy);
+    }
+    return PartConverter.defaultConverter(
+        fileUriPolicy.forSession(session.appName(), session.userId(), session.id()));
   }
 
   /** A {@link Runnable} that may throw, so the a2a client's checked exception can propagate. */
@@ -264,6 +360,7 @@ public class RemoteA2AAgent extends BaseAgent {
     private final String requestJson;
     private final String agentName;
     private final Thread subscribeThread;
+    private final A2APartConverter partConverter;
 
     /** True while {@code sendMessage} is running on {@link #subscribeThread}. */
     private volatile boolean dispatchingSynchronously = false;
@@ -291,12 +388,14 @@ public class RemoteA2AAgent extends BaseAgent {
         InvocationContext invocationContext,
         String requestJson,
         String agentName,
-        Thread subscribeThread) {
+        Thread subscribeThread,
+        A2APartConverter partConverter) {
       this.emitter = emitter;
       this.invocationContext = invocationContext;
       this.requestJson = requestJson;
       this.agentName = agentName;
       this.subscribeThread = subscribeThread;
+      this.partConverter = partConverter;
     }
 
     synchronized void handleError(Throwable e) {
@@ -331,7 +430,8 @@ public class RemoteA2AAgent extends BaseAgent {
 
       Optional<Event> eventOpt;
       try {
-        eventOpt = ResponseConverter.clientEventToEvent(clientEvent, invocationContext);
+        eventOpt =
+            ResponseConverter.clientEventToEvent(clientEvent, invocationContext, partConverter);
       } catch (Throwable t) {
         logger.warn("Failed to convert A2A event", t);
         handleError("Failed to convert the remote agent's response", t);

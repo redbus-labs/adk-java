@@ -16,6 +16,8 @@
 
 package com.google.adk.models;
 
+import com.google.adk.agents.InvocationContext;
+import com.google.adk.utils.ModelNameUtils;
 import io.reactivex.rxjava3.core.Flowable;
 
 /**
@@ -52,6 +54,28 @@ public abstract class BaseLlm {
    */
   public abstract Flowable<LlmResponse> generateContent(LlmRequest llmRequest, boolean stream);
 
+  /**
+   * Generates content with invocation identity when supported by the model.
+   *
+   * <p>The default delegates to the existing two-argument API so providers need not implement
+   * context-aware generation. Decorators can override this method for session-aware behavior.
+   */
+  public Flowable<LlmResponse> generateContent(
+      LlmRequest llmRequest, boolean stream, InvocationContext context) {
+    return generateContent(llmRequest, stream);
+  }
+
   /** Creates a live connection to the LLM. */
   public abstract BaseLlmConnection connect(LlmRequest llmRequest);
+
+  /**
+   * Returns what this model supports. By default, {@link LlmCapabilities#outputSchemaAndTools()} is
+   * false when {@link ModelNameUtils#isGemini2Model} accepts the {@link #model()} name and true
+   * otherwise. Override it to report what the model itself supports.
+   */
+  public LlmCapabilities capabilities() {
+    return LlmCapabilities.builder()
+        .outputSchemaAndTools(!ModelNameUtils.isGemini2Model(model()))
+        .build();
+  }
 }

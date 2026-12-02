@@ -37,7 +37,6 @@ import dev.langchain4j.model.openai.OpenAiStreamingChatModel;
 import io.reactivex.rxjava3.core.Flowable;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -45,7 +44,7 @@ import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 class LangChain4jIntegrationTest {
 
   public static final String CLAUDE_4_6_SONNET = "claude-sonnet-4-6";
-  public static final String GEMINI_2_0_FLASH = "gemini-2.5-flash";
+  public static final String GEMINI_3_8_FLASH = "gemini-3.8-flash";
   public static final String GPT_4_O_MINI = "gpt-4o-mini";
 
   @Test
@@ -161,6 +160,7 @@ class LangChain4jIntegrationTest {
   }
 
   @Test
+  @EnabledIfEnvironmentVariable(named = "GOOGLE_API_KEY", matches = "\\S+")
   @EnabledIfEnvironmentVariable(named = "OPENAI_API_KEY", matches = "\\S+")
   void testAgentTool() {
     // given
@@ -174,7 +174,7 @@ class LangChain4jIntegrationTest {
         LlmAgent.builder()
             .name("weather-agent")
             .description("Weather agent")
-            .model(GEMINI_2_0_FLASH)
+            .model(GEMINI_3_8_FLASH)
             .instruction(
                 """
                 Your role is to always answer that the weather is sunny and 20°C.
@@ -239,8 +239,7 @@ class LangChain4jIntegrationTest {
     // given
     OpenAiChatModel gptModel =
         OpenAiChatModel.builder()
-            .baseUrl("http://langchain4j.dev/demo/openai/v1")
-            .apiKey(Objects.requireNonNullElse(System.getenv("OPENAI_API_KEY"), "demo"))
+            .apiKey(System.getenv("OPENAI_API_KEY"))
             .modelName(GPT_4_O_MINI)
             .build();
 
@@ -270,7 +269,7 @@ class LangChain4jIntegrationTest {
         LlmAgent.builder()
             .name("coordinator-agent")
             .description("Coordinator agent")
-            .model(GEMINI_2_0_FLASH)
+            .model(GEMINI_3_8_FLASH)
             .instruction(
                 """
                 Your role is to coordinate 2 agents:
@@ -372,12 +371,12 @@ class LangChain4jIntegrationTest {
             true);
 
     String fullResponse =
-        String.join(
-            "",
-            responses
-                .blockingStream()
-                .map(llmResponse -> llmResponse.content().get().text())
-                .toList());
+        responses
+            .filter(llmResponse -> !llmResponse.partial().orElse(false))
+            .blockingLast()
+            .content()
+            .get()
+            .text();
 
     // then
     assertTrue(fullResponse.contains("blue"));
@@ -391,8 +390,7 @@ class LangChain4jIntegrationTest {
     // given
     OpenAiStreamingChatModel streamingModel =
         OpenAiStreamingChatModel.builder()
-            .baseUrl("http://langchain4j.dev/demo/openai/v1")
-            .apiKey(Objects.requireNonNullElse(System.getenv("OPENAI_API_KEY"), "demo"))
+            .apiKey(System.getenv("OPENAI_API_KEY"))
             .modelName(GPT_4_O_MINI)
             .build();
 
@@ -432,15 +430,30 @@ class LangChain4jIntegrationTest {
     // when
     List<Event> eventsHi = askAgentStreaming(agent, "Hi");
     String responseToHi =
-        String.join("", eventsHi.stream().map(event -> event.content().get().text()).toList());
+        String.join(
+            "",
+            eventsHi.stream()
+                .filter(event -> !event.partial().orElse(false))
+                .map(event -> event.content().get().text())
+                .toList());
 
     List<Event> eventsQubit = askAgentStreaming(agent, "Tell me about qubits");
     String responseToQubit =
-        String.join("", eventsQubit.stream().map(event -> event.content().get().text()).toList());
+        String.join(
+            "",
+            eventsQubit.stream()
+                .filter(event -> !event.partial().orElse(false))
+                .map(event -> event.content().get().text())
+                .toList());
 
     List<Event> eventsWeather = askAgentStreaming(agent, "What's the weather in Paris?");
     String responseToWeather =
-        String.join("", eventsWeather.stream().map(Event::stringifyContent).toList());
+        String.join(
+            "",
+            eventsWeather.stream()
+                .filter(event -> !event.partial().orElse(false))
+                .map(Event::stringifyContent)
+                .toList());
 
     // then
 
@@ -497,12 +510,7 @@ class LangChain4jIntegrationTest {
     // Consolidate text parts from events that are not function calls or responses
     String finalWeatherTextResponse =
         eventsWeather.stream()
-            .filter(
-                event ->
-                    event.functionCalls().isEmpty()
-                        && event.functionResponses().isEmpty()
-                        && event.content().isPresent()
-                        && event.content().get().text() != null)
+            .filter(LangChain4jIntegrationTest::isFinalText)
             .map(event -> event.content().get().text())
             .collect(java.util.stream.Collectors.joining())
             .trim();
@@ -528,5 +536,14 @@ class LangChain4jIntegrationTest {
             && responseToWeather.contains("beautiful and sunny weather"));
     assertTrue(responseToWeather.contains("sunny"));
     assertTrue(responseToWeather.contains("24"));
+  }
+
+  /** Returns whether {@code event} is a final text event, not a chunk, call or response. */
+  private static boolean isFinalText(Event event) {
+    return !event.partial().orElse(false)
+        && event.functionCalls().isEmpty()
+        && event.functionResponses().isEmpty()
+        && event.content().isPresent()
+        && event.content().get().text() != null;
   }
 }

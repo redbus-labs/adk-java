@@ -23,6 +23,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getLast;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.common.truth.Truth.assertWithMessage;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static java.util.stream.Collectors.joining;
 import static org.junit.Assert.assertThrows;
@@ -42,6 +43,7 @@ import com.google.adk.plugins.BasePlugin;
 import com.google.adk.plugins.Plugin;
 import com.google.adk.sessions.InMemorySessionService;
 import com.google.adk.sessions.Session;
+import com.google.adk.sessions.State;
 import com.google.adk.testing.TestBaseAgent;
 import com.google.adk.testing.TestLlm;
 import com.google.adk.testing.TestNode;
@@ -53,6 +55,7 @@ import com.google.adk.workflow.Start;
 import com.google.adk.workflow.Workflow;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.genai.types.Content;
 import com.google.genai.types.FinishReason;
 import com.google.genai.types.FunctionCall;
@@ -63,10 +66,15 @@ import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.subscribers.TestSubscriber;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -131,6 +139,28 @@ public final class RunnerRootNodeTest {
   }
 
   @Test
+  public void runAsync_nodeRootWithANameThatANodePathCannotCarry_failsWithoutRunningIt() {
+    // App accepts the name, since an agent name may contain '.', but a node path cannot carry it.
+    AtomicInteger runs = new AtomicInteger();
+    Node node =
+        new TestNode(
+            "a.b",
+            (context, input) -> {
+              runs.incrementAndGet();
+              return Flowable.empty();
+            });
+    Runner runner = runner(node);
+    Session session = newSession(runner);
+    Flowable<Event> events = runner.runAsync(USER_ID, session.id(), USER_MESSAGE);
+
+    IllegalArgumentException error =
+        assertThrows(IllegalArgumentException.class, events::blockingSubscribe);
+
+    assertThat(error).hasMessageThat().contains("but 'a.b' does");
+    assertThat(runs.get()).isEqualTo(0);
+  }
+
+  @Test
   public void runAsync_nodeRoot_persistsItsStampedEventAndState() {
     Node node =
         new TestNode(
@@ -152,6 +182,114 @@ public final class RunnerRootNodeTest {
     assertThat(event.output()).hasValue("echoed");
     assertThat(getLast(saved.immutableEvents()).id()).isEqualTo(event.id());
     assertThat(saved.state()).containsEntry("durable", "saved");
+  }
+
+  @Test
+  public void runAsync_nodeRoot_writesThroughStateViewsOrClearThrowAndChangeNothing() {
+    // On a writable State, these writes change the live state without recording them in the delta.
+    Node node =
+        new TestNode(
+            "solo",
+            (context, input) -> {
+              State state = context.state();
+              Set<Map.Entry<String, Object>> entries = state.entrySet();
+              Set<String> keySet = state.keySet();
+              Collection<Object> values = state.values();
+              Map.Entry<String, Object> entry = entries.iterator().next();
+              Iterator<String> keys = keySet.iterator();
+              keys.next();
+              assertThrows(UnsupportedOperationException.class, () -> entry.setValue(2));
+              assertThrows(UnsupportedOperationException.class, () -> entries.removeIf(e -> true));
+              assertThrows(UnsupportedOperationException.class, () -> keySet.remove("count"));
+              assertThrows(UnsupportedOperationException.class, keys::remove);
+              assertThrows(UnsupportedOperationException.class, () -> values.removeIf(v -> true));
+              assertThrows(UnsupportedOperationException.class, values::clear);
+              UnsupportedOperationException thrown =
+                  assertThrows(UnsupportedOperationException.class, state::clear);
+              assertThat(thrown).hasMessageThat().contains("State.remove");
+              return Flowable.just("done");
+            });
+    Runner runner = runner(node);
+    Session session = newSession(runner, ImmutableMap.of("count", 1));
+
+    List<Event> events =
+        runner.runAsync(USER_ID, session.id(), USER_MESSAGE).toList().blockingGet();
+
+    assertThat(getOnlyElement(events).actions().stateDelta()).isEmpty();
+    assertThat(reload(runner, session).state()).containsExactly("count", 1);
+  }
+
+  @Test
+  public void runAsync_nodeRoot_stateEqualsAnotherStateOfTheSessionBothWays() {
+    AtomicReference<State> nodeState = new AtomicReference<>();
+    AtomicReference<State> callbackState = new AtomicReference<>();
+    Node node =
+        new TestNode(
+            "solo",
+            (context, input) -> {
+              nodeState.set(context.state());
+              callbackState.set(
+                  new CallbackContext(context.invocationContext(), /* eventActions= */ null)
+                      .state());
+              return Flowable.just("done");
+            });
+    Runner runner = runner(node);
+    Session session = newSession(runner, ImmutableMap.of("count", 1));
+
+    runner.runAsync(USER_ID, session.id(), USER_MESSAGE).blockingSubscribe();
+
+    // Truth's isEqualTo falls back to comparing entries, so these call equals directly.
+    assertWithMessage("node equals callback")
+        .that(nodeState.get().equals(callbackState.get()))
+        .isTrue();
+    assertWithMessage("callback equals node")
+        .that(callbackState.get().equals(nodeState.get()))
+        .isTrue();
+    assertThat(nodeState.get().hashCode()).isEqualTo(callbackState.get().hashCode());
+  }
+
+  @Test
+  public void runAsync_nodeRoot_writesThroughStateMethodsReachTheEventAndSession() {
+    Node node =
+        new TestNode(
+            "solo",
+            (context, input) -> {
+              State state = context.state();
+              // replaceAll iterates the read-only entrySet and writes through replace.
+              state.replaceAll((key, value) -> key.equals("count") ? 2 : value);
+              state.remove("gone");
+              state.put("put", 1);
+              state.putAll(ImmutableMap.of("putAll", 1));
+              state.putIfAbsent("putIfAbsent", 1);
+              state.compute("compute", (key, value) -> 1);
+              state.merge("merge", 1, (oldValue, value) -> value);
+              return Flowable.just("done");
+            });
+    Runner runner = runner(node);
+    Session session = newSession(runner, ImmutableMap.of("count", 1, "gone", 1));
+
+    List<Event> events =
+        runner.runAsync(USER_ID, session.id(), USER_MESSAGE).toList().blockingGet();
+
+    assertThat(getOnlyElement(events).actions().stateDelta())
+        .containsExactly(
+            "count",
+            2,
+            "gone",
+            State.REMOVED,
+            "put",
+            1,
+            "putAll",
+            1,
+            "putIfAbsent",
+            1,
+            "compute",
+            1,
+            "merge",
+            1);
+    assertThat(reload(runner, session).state())
+        .containsExactly(
+            "count", 2, "put", 1, "putAll", 1, "putIfAbsent", 1, "compute", 1, "merge", 1);
   }
 
   @Test
@@ -369,6 +507,42 @@ public final class RunnerRootNodeTest {
   }
 
   @Test
+  public void runAsync_resumingANodeRootWithAStateDelta_showsItToTheOnUserMessageCallback() {
+    List<Optional<Object>> seen = new ArrayList<>();
+    Plugin stateReader =
+        new BasePlugin("state_reader") {
+          @Override
+          public Maybe<Content> onUserMessageCallback(
+              InvocationContext invocationContext, Content userMessage) {
+            seen.add(Optional.ofNullable(invocationContext.session().state().get("step")));
+            return Maybe.empty();
+          }
+        };
+    Node ask =
+        new TestNode("ask", (context, input) -> Flowable.just(longRunningCallEvent("call_1")));
+    Runner runner = runner(ask, stateReader);
+    Session session = newSession(runner);
+    runner.runAsync(USER_ID, session.id(), USER_MESSAGE).blockingSubscribe();
+
+    runner
+        .runAsync(
+            USER_ID,
+            session.id(),
+            /* invocationId= */ null,
+            functionResponse(
+                FunctionResponse.builder()
+                    .id("call_1")
+                    .name("tool")
+                    .response(ImmutableMap.of("v", 1))
+                    .build()),
+            RunConfig.builder().build(),
+            ImmutableMap.<String, Object>of("step", "two"))
+        .blockingSubscribe();
+
+    assertThat(seen).containsExactly(Optional.empty(), Optional.of("two")).inOrder();
+  }
+
+  @Test
   public void runAsync_partialEventOfANodeRoot_isStreamedButNotPersisted() {
     Node node =
         new TestNode(
@@ -414,7 +588,7 @@ public final class RunnerRootNodeTest {
   }
 
   @Test
-  public void runAsync_resumingANodeRootInvocation_failsWithoutRunningTheNodeAgain() {
+  public void runAsync_resumingAFinishedNodeRootInvocation_replaysItsOutputWithoutRunningIt() {
     AtomicInteger runs = new AtomicInteger();
     Node node =
         new TestNode(
@@ -428,7 +602,7 @@ public final class RunnerRootNodeTest {
     String invocationId =
         runner.runAsync(USER_ID, session.id(), USER_MESSAGE).blockingFirst().invocationId();
 
-    TestSubscriber<Event> subscriber =
+    List<Event> events =
         runner
             .runAsync(
                 USER_ID,
@@ -437,11 +611,61 @@ public final class RunnerRootNodeTest {
                 /* newMessage= */ null,
                 RunConfig.builder().build(),
                 /* stateDelta= */ null)
-            .test();
-    subscriber.awaitDone(5, SECONDS);
+            .toList()
+            .blockingGet();
 
-    subscriber.assertError(UnsupportedOperationException.class);
     assertThat(runs.get()).isEqualTo(1);
+    Event replayed = getOnlyElement(events);
+    assertThat(replayed.output()).hasValue("done");
+    assertThat(replayed.invocationId()).isEqualTo(invocationId);
+  }
+
+  @Test
+  public void runAsync_resumingANodeRootWithTextWithoutResumability_keepsOnlyTheStateDelta() {
+    List<Object> inputs = new ArrayList<>();
+    Runner runner = runner(inputRecorder(inputs));
+    Session session = newSession(runner);
+    runner.runAsync(USER_ID, session.id(), USER_MESSAGE).blockingSubscribe();
+    String invocationId = getOnlyElement(reload(runner, session).immutableEvents()).invocationId();
+
+    runner
+        .runAsync(
+            USER_ID,
+            session.id(),
+            invocationId,
+            Content.fromParts(Part.fromText("more")),
+            RunConfig.builder().build(),
+            ImmutableMap.<String, Object>of("step", "two"))
+        .blockingSubscribe();
+
+    // As in Python, the node reruns on the message that started the invocation.
+    assertThat(inputs).containsExactly(USER_MESSAGE, USER_MESSAGE);
+    Session reloaded = reload(runner, session);
+    assertThat(texts(reloaded.immutableEvents())).doesNotContain("more");
+    assertThat(reloaded.state()).containsEntry("step", "two");
+    assertThat(reloaded.immutableEvents().stream().map(Event::invocationId).distinct())
+        .containsExactly(invocationId);
+  }
+
+  @Test
+  public void runAsync_resumingANodeRootWithoutResumabilityOrAMessage_rerunsOnItsFirstMessage() {
+    List<Object> inputs = new ArrayList<>();
+    Runner runner = runner(inputRecorder(inputs));
+    Session session = newSession(runner);
+    runner.runAsync(USER_ID, session.id(), USER_MESSAGE).blockingSubscribe();
+    String invocationId = getOnlyElement(reload(runner, session).immutableEvents()).invocationId();
+
+    runner
+        .runAsync(
+            USER_ID,
+            session.id(),
+            invocationId,
+            /* newMessage= */ null,
+            RunConfig.builder().build(),
+            /* stateDelta= */ null)
+        .blockingSubscribe();
+
+    assertThat(inputs).containsExactly(USER_MESSAGE, USER_MESSAGE);
   }
 
   @Test
@@ -489,26 +713,156 @@ public final class RunnerRootNodeTest {
   }
 
   @Test
-  public void runAsync_functionResponseToTheNodeRootsEarlierCall_failsWithoutRunningTheNodeAgain() {
-    AtomicInteger runs = new AtomicInteger();
+  public void runAsync_functionResponseToTheNodeRootsEarlierCall_runsTheNodeInThatInvocation() {
+    List<Object> inputs = new ArrayList<>();
     Node node =
         new TestNode(
             "solo",
             (context, input) -> {
-              runs.incrementAndGet();
+              inputs.add(input);
               return Flowable.just(functionCallEvent(IDENTIFIED_RESPONSE.id().orElseThrow()));
             });
     Runner runner = runner(node);
     Session session = newSession(runner);
+    String invocationId =
+        runner.runAsync(USER_ID, session.id(), USER_MESSAGE).blockingFirst().invocationId();
+
+    runner
+        .runAsync(USER_ID, session.id(), functionResponse(IDENTIFIED_RESPONSE))
+        .blockingSubscribe();
+
+    // The call was not long-running, so the node reruns on the invocation's first message.
+    assertThat(inputs).containsExactly(USER_MESSAGE, USER_MESSAGE);
+    assertThat(
+            reload(runner, session).immutableEvents().stream().map(Event::invocationId).distinct())
+        .containsExactly(invocationId);
+  }
+
+  @Test
+  public void runAsync_pluginReplacingTheMessageWithAnAnswer_completesTheNodeInThatInvocation() {
+    Node node =
+        new TestNode("ask", (context, input) -> Flowable.just(longRunningCallEvent("ask_1")));
+    Content answer =
+        functionResponse(
+            FunctionResponse.builder()
+                .id("ask_1")
+                .name("tool")
+                .response(ImmutableMap.of("result", "yes"))
+                .build());
+    AtomicBoolean replace = new AtomicBoolean();
+    Plugin answeringPlugin =
+        new BasePlugin("answering") {
+          @Override
+          public Maybe<Content> onUserMessageCallback(
+              InvocationContext invocationContext, Content userMessage) {
+            return replace.get() ? Maybe.just(answer) : Maybe.empty();
+          }
+        };
+    Runner runner = runner(node, answeringPlugin);
+    Session session = newSession(runner);
+    String invocationId =
+        runner.runAsync(USER_ID, session.id(), USER_MESSAGE).blockingFirst().invocationId();
+    replace.set(true);
+
+    List<Event> events =
+        runner
+            .runAsync(USER_ID, session.id(), Content.fromParts(Part.fromText("ignored")))
+            .toList()
+            .blockingGet();
+
+    Event output = getOnlyElement(events);
+    assertThat(output.output()).hasValue("yes");
+    assertThat(output.invocationId()).isEqualTo(invocationId);
+  }
+
+  @Test
+  public void runAsync_pluginReplacingTheMessageWithTextAndAnAnswer_failsBeforeRunningTheNode() {
+    AtomicInteger runs = new AtomicInteger();
+    Plugin mixingPlugin =
+        new BasePlugin("mixing") {
+          @Override
+          public Maybe<Content> onUserMessageCallback(
+              InvocationContext invocationContext, Content userMessage) {
+            return Maybe.just(textWithFunctionResponse(IDENTIFIED_RESPONSE));
+          }
+        };
+    Runner runner = runner(countingNode(runs), mixingPlugin);
+    Session session = newSession(runner);
+    Flowable<Event> events = runner.runAsync(USER_ID, session.id(), USER_MESSAGE);
+
+    IllegalArgumentException error =
+        assertThrows(IllegalArgumentException.class, events::blockingSubscribe);
+
+    assertThat(error).hasMessageThat().contains("both function responses and text");
+    assertThat(runs.get()).isEqualTo(0);
+    assertThat(reload(runner, session).immutableEvents()).isEmpty();
+  }
+
+  @Test
+  public void runAsync_pluginReplacingTheMessageWithAnAnswerToAnUnknownCall_failsBeforeRunning() {
+    AtomicInteger runs = new AtomicInteger();
+    Plugin answeringPlugin =
+        new BasePlugin("answering") {
+          @Override
+          public Maybe<Content> onUserMessageCallback(
+              InvocationContext invocationContext, Content userMessage) {
+            return Maybe.just(functionResponse(IDENTIFIED_RESPONSE));
+          }
+        };
+    Runner runner = runner(countingNode(runs), answeringPlugin);
+    Session session = newSession(runner);
+    Flowable<Event> events = runner.runAsync(USER_ID, session.id(), USER_MESSAGE);
+
+    IllegalArgumentException error =
+        assertThrows(IllegalArgumentException.class, events::blockingSubscribe);
+
+    assertThat(error).hasMessageThat().contains("No matching function call");
+    assertThat(runs.get()).isEqualTo(0);
+  }
+
+  @Test
+  public void runAsync_pluginReplacingAResumableNodeRootsAnswerWithTextAndAnAnswer_fails() {
+    AtomicInteger runs = new AtomicInteger();
+    Node node =
+        new TestNode(
+            "ask",
+            (context, input) -> {
+              runs.incrementAndGet();
+              return Flowable.just(longRunningCallEvent("ask_1"));
+            });
+    FunctionResponse answer =
+        FunctionResponse.builder()
+            .id("ask_1")
+            .name("tool")
+            .response(ImmutableMap.of("result", "yes"))
+            .build();
+    AtomicBoolean replace = new AtomicBoolean();
+    Plugin mixingPlugin =
+        new BasePlugin("mixing") {
+          @Override
+          public Maybe<Content> onUserMessageCallback(
+              InvocationContext invocationContext, Content userMessage) {
+            return replace.get() ? Maybe.just(textWithFunctionResponse(answer)) : Maybe.empty();
+          }
+        };
+    Runner runner =
+        runner(
+            App.builder()
+                .name(APP_NAME)
+                .rootNode(node)
+                .plugins(mixingPlugin)
+                .resumabilityConfig(ResumabilityConfig.builder().resumable(true).build())
+                .build());
+    Session session = newSession(runner);
     runner.runAsync(USER_ID, session.id(), USER_MESSAGE).blockingSubscribe();
-    int eventsAfterTheFirstRun = reload(runner, session).immutableEvents().size();
-    Flowable<Event> events =
-        runner.runAsync(USER_ID, session.id(), functionResponse(IDENTIFIED_RESPONSE));
+    replace.set(true);
+    Flowable<Event> events = runner.runAsync(USER_ID, session.id(), functionResponse(answer));
 
-    assertThrows(UnsupportedOperationException.class, events::blockingSubscribe);
+    IllegalArgumentException error =
+        assertThrows(IllegalArgumentException.class, events::blockingSubscribe);
 
+    assertThat(error).hasMessageThat().contains("both function responses and text");
     assertThat(runs.get()).isEqualTo(1);
-    assertThat(reload(runner, session).immutableEvents()).hasSize(eventsAfterTheFirstRun);
   }
 
   @Test
@@ -633,6 +987,13 @@ public final class RunnerRootNodeTest {
     return runner.sessionService().createSession(APP_NAME, USER_ID).blockingGet();
   }
 
+  private static Session newSession(Runner runner, Map<String, Object> state) {
+    return runner
+        .sessionService()
+        .createSession(APP_NAME, USER_ID, state, /* sessionId= */ null)
+        .blockingGet();
+  }
+
   private static Session reload(Runner runner, Session session) {
     return runner
         .sessionService()
@@ -656,6 +1017,16 @@ public final class RunnerRootNodeTest {
         (context, input) -> {
           context.state().put("partial_step", "done");
           return Flowable.error(failure);
+        });
+  }
+
+  /** Returns a node that adds each input it runs on to {@code inputs} and emits nothing. */
+  private static Node inputRecorder(List<Object> inputs) {
+    return new TestNode(
+        "solo",
+        (context, input) -> {
+          inputs.add(input);
+          return Flowable.empty();
         });
   }
 
@@ -699,6 +1070,13 @@ public final class RunnerRootNodeTest {
                 Part.builder()
                     .functionCall(FunctionCall.builder().id(callId).name("tool").build())
                     .build()))
+        .build();
+  }
+
+  /** Returns an event in which a node waits on the long-running call {@code callId}. */
+  private static Event longRunningCallEvent(String callId) {
+    return functionCallEvent(callId).toBuilder()
+        .longRunningToolIds(ImmutableSet.of(callId))
         .build();
   }
 

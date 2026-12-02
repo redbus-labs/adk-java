@@ -19,7 +19,6 @@ package com.google.adk.flows.llmflows;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.models.LlmRequest;
-import com.google.adk.utils.ModelNameUtils;
 import com.google.common.collect.ImmutableList;
 import com.google.genai.types.GenerateContentConfig;
 import com.google.genai.types.LiveConnectConfig;
@@ -65,15 +64,17 @@ public final class Basic implements RequestProcessor {
                     .orElseGet(() -> GenerateContentConfig.builder().build()))
             .liveConnectConfig(liveConnectConfigBuilder.build());
 
-    agent
-        .outputSchema()
-        .ifPresent(
-            outputSchema -> {
-              if (agent.toolsUnion().isEmpty()
-                  || ModelNameUtils.canUseOutputSchemaWithTools(modelName)) {
-                builder.outputSchema(outputSchema);
-              }
-            });
+    // A task node reports its structured output through finish_task instead.
+    if (!LlmAgent.runsAsTask(agent, context)) {
+      agent
+          .outputSchema()
+          .ifPresent(outputSchema -> {
+            if (!OutputSchema.needsSetModelResponseTool(agent, modelName, context)) {
+              builder.outputSchema(outputSchema);
+            }
+          });
+    }
+
     return Single.just(
         RequestProcessor.RequestProcessingResult.create(builder.build(), ImmutableList.of()));
   }

@@ -65,12 +65,16 @@ import kotlinx.coroutines.CoroutineDispatcher
  *   `EventActions`, the adapter throws once the Java call returns - the engine's event actions have
  *   no equivalent.
  *
- * Writes to the context's `skipSummarization`, `requestedToolConfirmations`, `agentState`, and
- * `rewindBeforeInvocationId` do cross to the engine.
+ * Writes to the context's `skipSummarization`, `requestedToolConfirmations`, `agentState`,
+ * `rewindBeforeInvocationId`, and `route` do cross to the engine.
  */
 object JavaAdkToKt {
 
-  /** Adapts an ADK Java tool, hopping to `dispatcher` for its (possibly blocking) calls. */
+  /**
+   * Adapts an ADK Java tool, hopping to `dispatcher` for its (possibly blocking) calls. A
+   * `FunctionTool` that returns a `Flowable` streams its items to the model in a live run; its
+   * `inputStream` parameter, if any, receives `null`.
+   */
   @JvmStatic
   @JvmOverloads
   fun asKtTool(
@@ -126,8 +130,11 @@ object JavaAdkToKt {
   ): List<KtPlugin> = javaPlugins.map { asKtPlugin(it, dispatcher) }
 
   /**
-   * Adapts an ADK Java model so the Kotlin engine can call it, running its generation on
-   * `dispatcher`.
+   * Adapts an ADK Java model so the Kotlin engine can call it, running its generation and live
+   * connections on `dispatcher`. Java's `BaseLlmConnection` cannot send activity signals or audio
+   * stream end, so a live connection throws on the signals and drops audio stream end. Opening a
+   * live connection also fails when automatic activity detection is disabled or `explicitVadSignal`
+   * is true.
    */
   @JvmStatic
   @JvmOverloads
@@ -139,9 +146,10 @@ object JavaAdkToKt {
   /**
    * Adapts an ADK Java session service for the Kotlin engine, running its calls on `dispatcher`. A
    * Java view of a Kotlin service is unwrapped to that Kotlin service, with no `dispatcher` hop.
-   * Resumption works across the adapter (`EventActions.agentState` crosses);
-   * `rewindBeforeInvocationId` crosses too, but a rewind drops the rewound turns only if the Java
-   * service stores that field.
+   * Resumption and rewinds work across the adapter if the Java service, like
+   * `InMemorySessionService`, returns the fields they read unchanged: `EventActions.agentState`,
+   * `rewindBeforeInvocationId`, `Event.isolationScope`, and a workflow node's output, node info,
+   * and routes.
    */
   @JvmStatic
   @JvmOverloads

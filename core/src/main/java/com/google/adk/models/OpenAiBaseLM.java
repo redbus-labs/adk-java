@@ -40,6 +40,8 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -59,8 +61,11 @@ public class OpenAiBaseLM extends BaseLlm {
   protected String baseUrl;
   protected String apiKey;
 
+  // Max context tokens limit for this provider/model
+  protected Integer maxContextTokens = null;
+
   // Prompt truncation defaults (equivalent to extra_body in OpenAI python SDK)
-  // -1 clips to the model's max context length
+  // -1 clips to the model's max context length, 0 disables truncation params
   protected Integer truncatePromptTokens = -1;
   // "left" drops the oldest tokens/messages from the front, keeping recent history
   protected String truncationSide = "left";
@@ -73,6 +78,21 @@ public class OpenAiBaseLM extends BaseLlm {
     super(modelName);
     this.baseUrl = baseUrl != null ? baseUrl.replaceAll("/+$", "") : "";
     this.apiKey = apiKey;
+  }
+
+  public Integer getMaxContextTokens() {
+    return maxContextTokens;
+  }
+
+  public void setMaxContextTokens(Integer maxContextTokens) {
+    this.maxContextTokens = maxContextTokens;
+  }
+
+  /** Fluent helper to configure max context tokens (also sets truncatePromptTokens). */
+  public OpenAiBaseLM withMaxContextTokens(Integer maxContextTokens) {
+    this.maxContextTokens = maxContextTokens;
+    this.truncatePromptTokens = maxContextTokens;
+    return this;
   }
 
   public Integer getTruncatePromptTokens() {
@@ -109,11 +129,11 @@ public class OpenAiBaseLM extends BaseLlm {
             payload.addProperty("max_tokens", 1024);
 
             // --- Default Prompt Truncation for vLLM / OpenAI-compatible backends ---
-            if (truncatePromptTokens != null) {
+            if (truncatePromptTokens != null && truncatePromptTokens != 0) {
               payload.addProperty("truncate_prompt_tokens", truncatePromptTokens);
-            }
-            if (truncationSide != null && !truncationSide.isEmpty()) {
-              payload.addProperty("truncation_side", truncationSide);
+              if (truncationSide != null && !truncationSide.isEmpty()) {
+                payload.addProperty("truncation_side", truncationSide);
+              }
             }
 
             // Forward Generation Config
@@ -170,28 +190,97 @@ public class OpenAiBaseLM extends BaseLlm {
                 StringBuilder textContent = new StringBuilder();
                 JsonArray toolCalls = new JsonArray();
                 List<JsonObject> toolResponseMessages = new ArrayList<>();
-                JsonArray imageParts = new JsonArray();
+                JsonArray multimodalContentParts = new JsonArray();
+                boolean hasMedia = false;
 
                 for (Part p : content.parts().get()) {
                   if (p.text().isPresent()) {
-                    textContent.append(p.text().get());
+                    String txt = p.text().get();
+                    textContent.append(txt);
+                    JsonObject textPart = new JsonObject();
+                    textPart.addProperty("type", "text");
+                    textPart.addProperty("text", txt);
+                    multimodalContentParts.add(textPart);
                   }
 
-                  // Multimodal / Inline Image Handling
-                  p.inlineData()
-                      .ifPresent(
-                          blob -> {
-                            if (blob.data().isPresent()) {
-                              String mime = blob.mimeType().orElse("image/jpeg");
-                              String b64 = Base64.getEncoder().encodeToString(blob.data().get());
-                              JsonObject imgObj = new JsonObject();
-                              imgObj.addProperty("type", "image_url");
-                              JsonObject urlObj = new JsonObject();
-                              urlObj.addProperty("url", "data:" + mime + ";base64," + b64);
-                              imgObj.add("image_url", urlObj);
-                              imageParts.add(imgObj);
-                            }
-                          });
+                  // Multimodal / Inline Media Handling (Image, Audio, Video)
+                  if (p.inlineData().isPresent()) {
+                    var blob = p.inlineData().get();
+                    if (blob.data().isPresent()) {
+                      hasMedia = true;
+                      String mime = blob.mimeType().orElse("image/jpeg").toLowerCase(Locale.ROOT);
+                      String b64 = Base64.getEncoder().encodeToString(blob.data().get());
+
+                      if (mime.startsWith("audio/")) {
+                        String format = mime.substring(6);
+                        int semi = format.indexOf(';');
+                        if (semi > 0) {
+                          format = format.substring(0, semi);
+                        }
+                        if ("mpeg".equals(format)) {
+                          format = "mp3";
+                        } else if ("x-wav".equals(format) || "wave".equals(format)) {
+                          format = "wav";
+                        } else if ("x-m4a".equals(format) || "mp4".equals(format)) {
+                          format = "m4a";
+                        }
+                        JsonObject audioPart = new JsonObject();
+                        audioPart.addProperty("type", "input_audio");
+                        JsonObject inputAudioObj = new JsonObject();
+                        inputAudioObj.addProperty("data", b64);
+                        inputAudioObj.addProperty("format", format);
+                        audioPart.add("input_audio", inputAudioObj);
+                        multimodalContentParts.add(audioPart);
+                      } else if (mime.startsWith("video/")) {
+                        JsonObject videoPart = new JsonObject();
+                        videoPart.addProperty("type", "video_url");
+                        JsonObject urlObj = new JsonObject();
+                        urlObj.addProperty("url", "data:" + mime + ";base64," + b64);
+                        videoPart.add("video_url", urlObj);
+                        multimodalContentParts.add(videoPart);
+                      } else {
+                        JsonObject imgObj = new JsonObject();
+                        imgObj.addProperty("type", "image_url");
+                        JsonObject urlObj = new JsonObject();
+                        urlObj.addProperty("url", "data:" + mime + ";base64," + b64);
+                        imgObj.add("image_url", urlObj);
+                        multimodalContentParts.add(imgObj);
+                      }
+                    }
+                  }
+
+                  // Multimodal / File URI Media Handling (Image, Audio, Video URLs)
+                  if (p.fileData().isPresent()) {
+                    var fileData = p.fileData().get();
+                    if (fileData.fileUri().isPresent()) {
+                      hasMedia = true;
+                      String uri = fileData.fileUri().get();
+                      String mime =
+                          fileData.mimeType().orElse("image/jpeg").toLowerCase(Locale.ROOT);
+                      if (mime.startsWith("audio/")) {
+                        JsonObject audioPart = new JsonObject();
+                        audioPart.addProperty("type", "audio_url");
+                        JsonObject urlObj = new JsonObject();
+                        urlObj.addProperty("url", uri);
+                        audioPart.add("audio_url", urlObj);
+                        multimodalContentParts.add(audioPart);
+                      } else if (mime.startsWith("video/")) {
+                        JsonObject videoPart = new JsonObject();
+                        videoPart.addProperty("type", "video_url");
+                        JsonObject urlObj = new JsonObject();
+                        urlObj.addProperty("url", uri);
+                        videoPart.add("video_url", urlObj);
+                        multimodalContentParts.add(videoPart);
+                      } else {
+                        JsonObject imgPart = new JsonObject();
+                        imgPart.addProperty("type", "image_url");
+                        JsonObject urlObj = new JsonObject();
+                        urlObj.addProperty("url", uri);
+                        imgPart.add("image_url", urlObj);
+                        multimodalContentParts.add(imgPart);
+                      }
+                    }
+                  }
 
                   // Assistant Tool Calls
                   if (p.functionCall().isPresent()) {
@@ -252,20 +341,11 @@ public class OpenAiBaseLM extends BaseLlm {
 
                 boolean hasText = textContent.length() > 0;
                 boolean hasToolCalls = toolCalls.size() > 0;
-                boolean hasImages = imageParts.size() > 0;
 
-                if (hasImages) {
+                if (hasMedia) {
                   JsonObject msg = new JsonObject();
                   msg.addProperty("role", role);
-                  JsonArray contentArray = new JsonArray();
-                  if (hasText) {
-                    JsonObject textObj = new JsonObject();
-                    textObj.addProperty("type", "text");
-                    textObj.addProperty("text", textContent.toString());
-                    contentArray.add(textObj);
-                  }
-                  imageParts.forEach(contentArray::add);
-                  msg.add("content", contentArray);
+                  msg.add("content", multimodalContentParts);
                   if (hasToolCalls) {
                     msg.add("tool_calls", toolCalls);
                   }
@@ -769,5 +849,45 @@ public class OpenAiBaseLM extends BaseLlm {
             },
             err -> System.err.println("\nRequest Failed: " + err.getMessage()),
             () -> System.out.println("\n[Test Complete]"));
+
+    // Image testing
+    // 1. Initialize client with a Vision-capable model
+    // Note: The model running on vLLM/Ollama MUST be a vision model (e.g. Qwen2-VL,
+    // Llama-3.2-Vision, PaliGemma)
+    llm = new OpenAiBaseLM(modelId, vllmBaseUrl, "sk-dummy");
+
+    // 2. Read local image file as bytes
+    byte[] imageBytes =
+        Files.readAllBytes(
+            Path.of("C:\\Users\\..\\Pictures\\Screenshots\\Screenshot 2024-11-13 112737.png"));
+
+    // 3. Create content with both text and the image part
+    userContent =
+        com.google.genai.types.Content.builder()
+            .role("user")
+            .parts(
+                List.of(
+                    com.google.genai.types.Part.fromText(
+                        "What is shown in this picture? Be concise."),
+                    com.google.genai.types.Part.fromBytes(imageBytes, "image/png")))
+            .build();
+
+    request = com.google.adk.models.LlmRequest.builder().contents(List.of(userContent)).build();
+
+    // 4. Send request
+    llm.generateContent(request, false)
+        .blockingSubscribe(
+            resp -> {
+              resp.content()
+                  .flatMap(com.google.genai.types.Content::parts)
+                  .ifPresent(
+                      parts -> {
+                        for (com.google.genai.types.Part p : parts) {
+                          p.text().ifPresent(System.out::println);
+                        }
+                      });
+            },
+            err -> System.err.println("Error: " + err.getMessage()),
+            () -> System.out.println("\n[DONE]"));
   }
 }
