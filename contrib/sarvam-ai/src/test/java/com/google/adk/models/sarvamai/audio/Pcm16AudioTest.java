@@ -32,6 +32,7 @@ class Pcm16AudioTest {
     assertEquals(16000, ByteBuffer.wrap(wav).order(ByteOrder.LITTLE_ENDIAN).getInt(24));
     assertThrows(IllegalArgumentException.class, () -> Pcm16Audio.toWav(new byte[1], 16000, 1));
     assertThrows(IllegalArgumentException.class, () -> Pcm16Audio.toWav(new byte[2], 16000, 2));
+    assertThrows(IllegalArgumentException.class, () -> Pcm16Audio.extract(new byte[3]));
   }
 
   @Test

@@ -59,10 +59,13 @@ public final class Pcm16Audio {
         && bytes[11] == 'E';
   }
 
-  /** Returns the data chunk of a WAV container, or the input when it is already raw PCM. */
+  /** Returns the data chunk of a WAV container, or the input when it is already raw PCM16. */
   public static byte[] extract(byte[] bytes) {
     if (bytes == null) return new byte[0];
-    if (!isWav(bytes)) return bytes;
+    if (!isWav(bytes)) {
+      if ((bytes.length & 1) != 0) throw new IllegalArgumentException("Truncated PCM16 sample");
+      return bytes;
+    }
     ByteBuffer wav = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
     for (long offset = 12; offset + 8 <= bytes.length; ) {
       int index = (int) offset;

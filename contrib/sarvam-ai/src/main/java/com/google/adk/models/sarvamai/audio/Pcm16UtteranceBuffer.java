@@ -27,12 +27,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Bounded PCM16 capture with energy-based speech detection and a silence watchdog.
+ * Bounded mono PCM16 capture with energy-based speech detection and a silence watchdog.
  *
- * <p>This component detects audio boundaries only. Speech energy is not proof of a user request;
- * callers own transcription, turn scheduling and interruption policy. End callbacks run under the
- * capture monitor and may inspect or drain the buffer. Callers coordinating capture with other
- * state can supply their existing monitor. Close each instance when capture ends.
+ * <p>This component detects audio boundaries only (expecting 1-channel 16-bit little-endian PCM).
+ * Speech energy is not proof of a user request; callers own transcription, turn scheduling and
+ * interruption policy. End callbacks run under the capture monitor so callers supplying a shared
+ * monitor can inspect or drain the buffer atomically; callbacks must remain non-blocking. Close
+ * each instance when capture ends.
  */
 public final class Pcm16UtteranceBuffer implements AutoCloseable {
   private static final Logger logger = LoggerFactory.getLogger(Pcm16UtteranceBuffer.class);

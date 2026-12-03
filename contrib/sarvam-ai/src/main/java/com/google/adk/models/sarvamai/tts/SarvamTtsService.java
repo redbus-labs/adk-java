@@ -77,9 +77,10 @@ public final class SarvamTtsService {
   }
 
   private static ScheduledThreadPoolExecutor createCancelWatchers() {
+    int poolSize = Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors()));
     var executor =
         new ScheduledThreadPoolExecutor(
-            1,
+            poolSize,
             runnable -> {
               Thread thread =
                   new Thread(
