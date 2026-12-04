@@ -53,6 +53,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.genai.types.Content;
+import com.google.genai.types.CustomMetadata;
 import com.google.genai.types.FinishReason;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionDeclaration;
@@ -147,6 +148,12 @@ public final class BaseLlmFlowTest {
             .content(content)
             .avgLogprobs(-0.123)
             .finishReason(new FinishReason(FinishReason.Known.STOP))
+            .customMetadata(
+                ImmutableList.of(
+                    CustomMetadata.builder()
+                        .key("bedrock.cacheWriteInputTokens")
+                        .stringValue("1628")
+                        .build()))
             .usageMetadata(
                 GenerateContentResponseUsageMetadata.builder()
                     .promptTokenCount(10)
@@ -164,6 +171,7 @@ public final class BaseLlmFlowTest {
     assertThat(event.content()).hasValue(content);
     assertThat(event.avgLogprobs()).hasValue(-0.123);
     assertThat(event.finishReason()).hasValue(new FinishReason(FinishReason.Known.STOP));
+    assertThat(event.customMetadata()).hasValue(llmResponse.customMetadata().get());
     assertThat(event.usageMetadata())
         .hasValue(
             GenerateContentResponseUsageMetadata.builder()
