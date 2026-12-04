@@ -15,6 +15,7 @@ import com.google.adk.tools.BaseTool;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
 import com.google.genai.types.Content;
+import com.google.genai.types.CustomMetadata;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionDeclaration;
 import com.google.genai.types.GenerateContentConfig;
@@ -620,6 +621,10 @@ public class BedrockBaseLM extends BaseLlm {
       String model, JSONArray system, JSONArray messages, JSONArray tools) {
     ConverseRequest.Builder builder =
         ConverseRequest.builder().modelId(model).messages(toSdkMessages(messages));
+    if ("global.openai.gpt-5.6-luna".equals(model)) {
+      builder.additionalModelRequestFields(
+          toDocument(Map.of("reasoning", Map.of("effort", "low"))));
+    }
     List<SystemContentBlock> systemBlocks = toSdkSystem(system);
     if (!systemBlocks.isEmpty()) {
       builder.system(systemBlocks);
@@ -636,6 +641,9 @@ public class BedrockBaseLM extends BaseLlm {
     ConverseRequest request = buildSdkConverseRequest(model, system, messages, tools);
     ConverseStreamRequest.Builder builder =
         ConverseStreamRequest.builder().modelId(model).messages(request.messages());
+    if (request.additionalModelRequestFields() != null) {
+      builder.additionalModelRequestFields(request.additionalModelRequestFields());
+    }
     if (request.hasSystem()) {
       builder.system(request.system());
     }
@@ -837,6 +845,16 @@ public class BedrockBaseLM extends BaseLlm {
 
     if (usageMetadata != null) {
       responseBuilder.usageMetadata(usageMetadata);
+      Object usage = getKeyIgnoreCase(agentresponse, "usage", "Usage");
+      if (usage instanceof JSONObject usageJson) {
+        addCacheWriteMetadata(
+            responseBuilder,
+            firstPresent(
+                usageJson,
+                "cacheWriteInputTokens",
+                "cache_write_input_tokens",
+                "CacheWriteInputTokens"));
+      }
     }
 
     return Flowable.just(responseBuilder.build());
@@ -1123,7 +1141,11 @@ public class BedrockBaseLM extends BaseLlm {
                               .partial(false);
                       GenerateContentResponseUsageMetadata usage =
                           getUsageMetadata(
-                              inputTokens.get(),
+                              // Bedrock excludes cache reads/writes from inputTokens; ADK's prompt
+                              // count includes the entire prompt, matching Gemini's contract.
+                              inputTokens.get()
+                                  + cacheReadInputTokens.get()
+                                  + cacheWriteInputTokens.get(),
                               outputTokens.get(),
                               totalTokens.get(),
                               0,
@@ -1135,6 +1157,7 @@ public class BedrockBaseLM extends BaseLlm {
                             cacheReadInputTokens.get(),
                             cacheWriteInputTokens.get());
                         response.usageMetadata(usage);
+                        addCacheWriteMetadata(response, cacheWriteInputTokens.get());
                       }
                       if (terminated.compareAndSet(false, true)) {
                         emitter.onNext(response.build());
@@ -1695,6 +1718,18 @@ public class BedrockBaseLM extends BaseLlm {
         io.reactivex.rxjava3.core.BackpressureStrategy.BUFFER);
   }
 
+  private static void addCacheWriteMetadata(LlmResponse.Builder response, int cacheWriteTokens) {
+    if (cacheWriteTokens > 0) {
+      // CustomMetadata.numericValue is a float; strings preserve the exact integer count.
+      response.customMetadata(
+          ImmutableList.of(
+              CustomMetadata.builder()
+                  .key("bedrock.cacheWriteInputTokens")
+                  .stringValue(Integer.toString(cacheWriteTokens))
+                  .build()));
+    }
+  }
+
   // Add overloaded method for streaming token usage
   private GenerateContentResponseUsageMetadata getUsageMetadata(
       int promptTokens,
@@ -1792,6 +1827,9 @@ public class BedrockBaseLM extends BaseLlm {
                         "cacheWriteInputTokens",
                         "cache_write_input_tokens",
                         "CacheWriteInputTokens");
+
+                // ADK counts cached input as part of the full prompt, just as Gemini does.
+                promptTokens += cachedPromptTokens + cacheWriteTokens;
 
                 if (totalTokens == 0 && (promptTokens > 0 || completionTokens > 0)) {
                   totalTokens = promptTokens + completionTokens;

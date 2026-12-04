@@ -1440,6 +1440,7 @@ public abstract class BaseLlmFlow implements BaseFlow {
             .avgLogprobs(llmResponse.avgLogprobs().orElse(null))
             .finishReason(llmResponse.finishReason().orElse(null))
             .usageMetadata(llmResponse.usageMetadata().orElse(null))
+            .customMetadata(llmResponse.customMetadata().orElse(null))
             .modelVersion(llmResponse.modelVersion().orElse(null))
             .inputTranscription(llmResponse.inputTranscription().orElse(null))
             .outputTranscription(llmResponse.outputTranscription().orElse(null))
