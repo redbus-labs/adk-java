@@ -25,6 +25,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.genai.Client;
 import com.google.genai.ResponseStream;
+import com.google.genai.types.Candidate;
 import com.google.genai.types.ClientOptions;
 import com.google.genai.types.Content;
 import com.google.genai.types.GenerateContentConfig;
@@ -37,6 +38,7 @@ import java.time.Duration;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -50,7 +52,8 @@ import org.slf4j.LoggerFactory;
  * Represents the Gemini Generative AI model.
  *
  * <p>This class provides methods for interacting with the Gemini model, including standard
- * request-response generation and establishing persistent bidirectional connections.
+ * request-response generation and establishing persistent bidirectional connections. On the Gemini
+ * API, requests use {@code v1beta} unless the client or the request sets an API version.
  */
 public class Gemini extends BaseLlm {
 
@@ -76,6 +79,12 @@ public class Gemini extends BaseLlm {
 
   private static final Pattern PINNED_VERSION_SUFFIX = Pattern.compile("-\\d+$");
 
+  /**
+   * The Gemini API version ADK requests when a client has none configured. The SDK's default,
+   * {@code v1}, has no Live API, context caching, speech output or {@code -latest} model aliases.
+   */
+  private static final String GEMINI_API_VERSION = "v1beta";
+
   private static OkHttpClient prepareHttpClient(@Nullable ExecutorService executorService) {
     OkHttpClient client =
         executorService == null
@@ -92,7 +101,12 @@ public class Gemini extends BaseLlm {
   // Every client ADK builds starts here, so each sends ADK's tracking tag.
   private static Client.Builder adkClientBuilder(@Nullable ExecutorService executorService) {
     return Client.builder()
-        .httpOptions(HttpOptions.builder().headers(TrackingHeaders.GENAI_SDK_HEADERS).build())
+        .httpOptions(
+            HttpOptions.builder()
+                .headers(
+                    TrackingHeaders.genAiSdkHeaders(
+                        TrackingHeaders.adkGenAiClientTargetsGoogleApis(System::getenv)))
+                .build())
         .clientOptions(
             ClientOptions.builder().customHttpClient(prepareHttpClient(executorService)).build());
   }
@@ -118,12 +132,16 @@ public class Gemini extends BaseLlm {
   private final Client apiClient;
   // True when apiClient already sends ADK's tracking tag.
   private final boolean clientSendsTrackingHeaders;
+  // The API version requested on calls that set none, or null to keep apiClient's own.
+  private final @Nullable String requestApiVersion;
 
   /**
-   * Constructs a new Gemini instance. Each generate request sent through {@code apiClient} carries
-   * ADK's tracking tag, which the genai SDK appends to the client's tracking headers. If the
-   * client's own headers already carry an ADK tag, requests send two because the SDK does not
-   * expose a client's headers.
+   * Constructs a new Gemini instance. Each generate request and live connection sent through {@code
+   * apiClient} carries ADK's tracking tag, which the genai SDK appends to the client's tracking
+   * headers. On Agent Engine, Cloud Run or Kubernetes the tag names that runtime unless a base URL
+   * ADK can see, in the request config or the environment, points outside Google APIs; the client's
+   * own base URL is not visible. If the client's own headers already carry an ADK tag, requests
+   * send two because the SDK does not expose a client's headers.
    *
    * @param modelName The name of the Gemini model to use (e.g., "gemini-2.5-flash").
    * @param apiClient The genai {@link com.google.genai.Client} instance for making API calls.
@@ -136,6 +154,8 @@ public class Gemini extends BaseLlm {
     super(modelName);
     this.apiClient = Objects.requireNonNull(apiClient, "apiClient cannot be null");
     this.clientSendsTrackingHeaders = clientSendsTrackingHeaders;
+    this.requestApiVersion =
+        !apiClient.vertexAI() && apiClient.isDefaultApiVersion() ? GEMINI_API_VERSION : null;
   }
 
   /**
@@ -287,7 +307,7 @@ public class Gemini extends BaseLlm {
     if (preparedRequest.cacheConfig().isEmpty()) {
       return sendRequest(effectiveModelName, preparedRequest, stream, /* cacheMetadata= */ null);
     }
-    return new GeminiContextCacheManager(apiClient, effectiveModelName)
+    return new GeminiContextCacheManager(apiClient, effectiveModelName, requestApiVersion)
         .handleContextCaching(preparedRequest)
         .flatMapPublisher(
             cached -> sendRequest(effectiveModelName, cached.request(), stream, cached.metadata()));
@@ -310,8 +330,9 @@ public class Gemini extends BaseLlm {
         llmRequest.tools().size());
 
     if (!clientSendsTrackingHeaders) {
-      config = withTrackingHeaders(config);
+      config = withTrackingHeaders(config, apiClient.vertexAI());
     }
+    config = withRequestApiVersion(config);
     if (stream) {
       logger.debug("Sending streaming generateContent request to model {}", effectiveModelName);
       CompletableFuture<ResponseStream<GenerateContentResponse>> streamFuture =
@@ -333,19 +354,50 @@ public class Gemini extends BaseLlm {
 
   /**
    * Returns {@code config} with ADK's tracking tag merged into its request headers, which the genai
-   * SDK appends to the client's own.
+   * SDK appends to the client's own. The tag carries the runtime only toward a Google API.
    */
-  private static GenerateContentConfig withTrackingHeaders(@Nullable GenerateContentConfig config) {
+  private static GenerateContentConfig withTrackingHeaders(
+      @Nullable GenerateContentConfig config, boolean vertexAi) {
     GenerateContentConfig base = config != null ? config : GenerateContentConfig.builder().build();
-    HttpOptions httpOptions = base.httpOptions().orElseGet(() -> HttpOptions.builder().build());
+    return base.toBuilder().httpOptions(withTrackingHeaders(base.httpOptions(), vertexAi)).build();
+  }
+
+  /**
+   * Returns {@code httpOptions}, or empty options, with ADK's tracking tag merged into its headers.
+   * The tag carries the runtime only toward a Google API.
+   */
+  private static HttpOptions withTrackingHeaders(
+      Optional<HttpOptions> httpOptions, boolean vertexAi) {
+    HttpOptions base = httpOptions.orElseGet(() -> HttpOptions.builder().build());
     return base.toBuilder()
-        .httpOptions(
-            httpOptions.toBuilder()
-                .headers(
-                    TrackingHeaders.mergeIntoGenAiSdkHeaders(
-                        httpOptions.headers().orElse(ImmutableMap.of())))
-                .build())
+        .headers(
+            TrackingHeaders.mergeIntoGenAiSdkHeaders(
+                base.headers().orElse(ImmutableMap.of()),
+                TrackingHeaders.genAiTargetsGoogleApis(
+                    base.baseUrl().orElse(null), vertexAi, System::getenv)))
         .build();
+  }
+
+  /** Returns {@code config} with {@link #requestApiVersion} in its HTTP options, if one applies. */
+  private @Nullable GenerateContentConfig withRequestApiVersion(
+      @Nullable GenerateContentConfig config) {
+    if (requestApiVersion == null) {
+      return config;
+    }
+    GenerateContentConfig base = config != null ? config : GenerateContentConfig.builder().build();
+    return base.toBuilder()
+        .httpOptions(withApiVersion(base.httpOptions().orElse(null), requestApiVersion))
+        .build();
+  }
+
+  /** Returns {@code httpOptions} with {@code apiVersion} set, unless they already set one. */
+  static HttpOptions withApiVersion(@Nullable HttpOptions httpOptions, String apiVersion) {
+    if (httpOptions == null) {
+      return HttpOptions.builder().apiVersion(apiVersion).build();
+    }
+    return httpOptions.apiVersion().isPresent()
+        ? httpOptions
+        : httpOptions.toBuilder().apiVersion(apiVersion).build();
   }
 
   /**
@@ -438,7 +490,28 @@ public class Gemini extends BaseLlm {
    */
   private static Flowable<LlmResponse> aggregateStream(
       Flowable<GenerateContentResponse> rawResponses, @Nullable CacheMetadata cacheMetadata) {
-    return Flowable.defer(() -> new StreamState().process(rawResponses, cacheMetadata));
+    return Flowable.defer(() -> {
+      StreamingResponseAggregator aggregator = new StreamingResponseAggregator();
+      return rawResponses
+          .concatMap(rawResponse -> processRawResponse(aggregator, rawResponse))
+          .concatWith(
+              Flowable.defer(() ->
+                  Flowable.fromOptional(aggregator.aggregate())
+                      .map(response -> withCacheMetadata(response, cacheMetadata))));
+    });
+  }
+
+  private static Flowable<LlmResponse> processRawResponse(
+      StreamingResponseAggregator aggregator, GenerateContentResponse rawResponse) {
+    Optional<Candidate> candidate =
+        rawResponse.candidates().flatMap(candidates -> candidates.stream().findFirst());
+    // Model output and tool arguments must not be logged, so only the chunk's shape is.
+    logger.trace(
+        "Streaming chunk: {} parts, finish reason {}",
+        candidate.flatMap(Candidate::content).flatMap(Content::parts).map(List::size).orElse(0),
+        candidate.flatMap(Candidate::finishReason).map(Object::toString).orElse("none"));
+    // A chunk without content emits nothing; aggregate() keeps its usage and finish reason.
+    return Flowable.fromOptional(aggregator.processRawResponse(rawResponse));
   }
 
   /**
@@ -476,22 +549,35 @@ public class Gemini extends BaseLlm {
         llmRequest.tools().size(),
         liveConnectConfig.systemInstruction().isPresent());
 
+    if (!clientSendsTrackingHeaders) {
+      // The genai SDK appends these connection headers to the client's own.
+      liveConnectConfig =
+          liveConnectConfig.toBuilder()
+              .httpOptions(
+                  withTrackingHeaders(liveConnectConfig.httpOptions(), apiClient.vertexAI()))
+              .build();
+    }
     return new GeminiLlmConnection(
         effectiveModelName, connectLiveTransport(effectiveModelName, liveConnectConfig));
   }
 
   /**
    * Returns the request's live config with tools and safety settings from its generate content
-   * config, as in ADK Python's connect. Built-in tools such as Google Search are added only to the
-   * generate content config and would otherwise be lost.
+   * config, as in ADK Python's connect, and with {@link #requestApiVersion}, if one applies.
+   * Built-in tools such as Google Search are added only to the generate content config and would
+   * otherwise be lost.
    */
-  private static LiveConnectConfig liveConnectConfigFor(LlmRequest llmRequest) {
+  private LiveConnectConfig liveConnectConfigFor(LlmRequest llmRequest) {
     LiveConnectConfig liveConnectConfig = llmRequest.liveConnectConfig();
+    LiveConnectConfig.Builder builder = liveConnectConfig.toBuilder();
+    if (requestApiVersion != null) {
+      builder.httpOptions(
+          withApiVersion(liveConnectConfig.httpOptions().orElse(null), requestApiVersion));
+    }
     if (llmRequest.config().isEmpty()) {
-      return liveConnectConfig;
+      return builder.build();
     }
     GenerateContentConfig config = llmRequest.config().get();
-    LiveConnectConfig.Builder builder = liveConnectConfig.toBuilder();
     config.tools().ifPresent(builder::tools);
     // A safety setting on the live config takes precedence.
     if (liveConnectConfig.safetySettings().isEmpty()) {
@@ -511,48 +597,5 @@ public class Gemini extends BaseLlm {
   protected CompletableFuture<GeminiLiveTransport> connectLiveTransport(
       String modelName, LiveConnectConfig config) {
     return apiClient.async.live.connect(modelName, config).thenApply(GenAiLiveTransport::new);
-  }
-
-  /** Feeds one stream's raw responses to a {@link StreamingResponseAggregator}. */
-  private static final class StreamState {
-    private final StreamingResponseAggregator aggregator = new StreamingResponseAggregator();
-    // Kept from the error chunk, so a later chunk without candidates cannot drop it.
-    private @Nullable String finishMessage = null;
-
-    private Flowable<LlmResponse> process(
-        Flowable<GenerateContentResponse> rawResponses, @Nullable CacheMetadata cacheMetadata) {
-      return rawResponses
-          .concatMap(this::processRawResponse)
-          .concatWith(
-              Flowable.defer(() ->
-                  Flowable.fromOptional(aggregator.aggregate())
-                      .map(this::withFinishMessage)
-                      .map(response -> withCacheMetadata(response, cacheMetadata))));
-    }
-
-    private Flowable<LlmResponse> processRawResponse(GenerateContentResponse rawResponse) {
-      rawResponse
-          .candidates()
-          .flatMap(candidates -> candidates.stream().findFirst())
-          .filter(candidate -> candidate.finishReason().isPresent())
-          .ifPresent(candidate -> finishMessage = candidate.finishMessage().orElse(null));
-
-      LlmResponse response = LlmResponse.create(rawResponse);
-      // Model output and tool arguments must not be logged, so only the chunk's shape is.
-      logger.trace(
-          "Streaming chunk: {} parts, finish reason {}",
-          response.content().flatMap(Content::parts).map(List::size).orElse(0),
-          response.finishReason().map(Object::toString).orElse("none"));
-      // A chunk without content emits nothing; aggregate() keeps its usage and finish reason.
-      return Flowable.fromOptional(aggregator.processResponse(response));
-    }
-
-    /** Puts the finish message on an aggregated response whose finish reason is an error. */
-    private LlmResponse withFinishMessage(LlmResponse response) {
-      if (finishMessage == null || response.errorCode().isEmpty()) {
-        return response;
-      }
-      return response.toBuilder().errorMessage(finishMessage).build();
-    }
   }
 }

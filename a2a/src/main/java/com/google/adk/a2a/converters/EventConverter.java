@@ -18,6 +18,7 @@ package com.google.adk.a2a.converters;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 
+import com.google.adk.a2a.common.A2AMetadata;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.annotations.Experimental;
 import com.google.adk.events.Event;
@@ -185,9 +186,9 @@ public final class EventConverter {
    * Returns the parts from the context events that should be sent to the agent.
    *
    * <p>All session events from the previous remote agent response (or the beginning of the session
-   * in case of the first agent invocation) are included into the A2A message. Events from other
-   * agents are presented as user messages and rephased as if a user was telling what happened in
-   * the session up to the point. Credential parts are left out.
+   * in case of the first agent invocation) are included into the A2A message. A failed request is
+   * not a response. Events from other agents are presented as user messages and rephased as if a
+   * user was telling what happened in the session up to the point. Credential parts are left out.
    *
    * @param context The invocation context to get the parts from.
    * @return A list of A2A Parts.
@@ -201,7 +202,8 @@ public final class EventConverter {
     int lastResponseIndex = -1;
     for (int i = events.size() - 1; i >= 0; i--) {
       Event event = events.get(i);
-      if (event.author().equals(context.agent().name())) {
+      // A failed request's turn may not have reached the remote agent, so it is sent again.
+      if (event.author().equals(context.agent().name()) && !isFailedRequest(event)) {
         lastResponseIndex = i;
         break;
       }
@@ -225,6 +227,14 @@ public final class EventConverter {
     return partsBuilder.build();
   }
 
+  /** Returns whether the event records a failed request: an error with no response or context. */
+  private static boolean isFailedRequest(Event event) {
+    return event.errorMessage().isPresent()
+        && contextId(event).isEmpty()
+        && event.customMetadata().orElse(ImmutableList.of()).stream()
+            .noneMatch(m -> m.key().orElse("").equals(A2AMetadata.Key.RESPONSE.getValue()));
+  }
+
   /**
    * Rephrases the content of an event authored by another agent as a user message, or returns empty
    * when the event has no parts to present.
@@ -236,6 +246,8 @@ public final class EventConverter {
             // convert only non-thought parts to user message parts, skip thought parts as they are
             // not meant to be shown to the user
             .filter(part -> !part.thought().orElse(false))
+            // A server-side tool call or response is left out, as ADK Python and Kotlin do.
+            .filter(part -> part.toolCall().isEmpty() && part.toolResponse().isEmpty())
             .map(part -> PartConverter.remoteCallAsUserPart(event.author(), part))
             .collect(toImmutableList());
     if (parts.isEmpty()) {

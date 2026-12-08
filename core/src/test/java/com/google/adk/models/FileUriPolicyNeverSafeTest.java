@@ -14,21 +14,18 @@
  * limitations under the License.
  */
 
-package com.google.adk.a2a.converters;
+package com.google.adk.models;
 
 import static com.google.common.truth.Truth.assertThat;
 
-import com.google.adk.a2a.converters.FileUriPolicy.FileUriContext;
+import com.google.adk.models.FileUriPolicy.FileUriContext;
 import com.google.common.collect.ImmutableList;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 import org.junit.runners.Parameterized.Parameters;
 
-/**
- * URIs that no policy admits, not even the default, {@link FileUriPolicy#allowAll()} or a
- * predicate.
- */
+/** URIs that no policy admits, not even {@link FileUriPolicy#allowAll()} or a predicate. */
 @RunWith(Parameterized.class)
 public class FileUriPolicyNeverSafeTest {
 

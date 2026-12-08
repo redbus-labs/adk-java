@@ -14,14 +14,14 @@
  * limitations under the License.
  */
 
-package com.google.adk.a2a.converters;
+package com.google.adk.models;
 
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.truth.Truth.assertWithMessage;
 import static org.junit.Assert.assertThrows;
 
-import com.google.adk.a2a.converters.FileUriPolicy.DisallowedAction;
-import com.google.adk.a2a.converters.FileUriPolicy.FileUriContext;
+import com.google.adk.models.FileUriPolicy.DisallowedAction;
+import com.google.adk.models.FileUriPolicy.FileUriContext;
 import com.google.common.collect.ImmutableList;
 import java.util.Objects;
 import org.junit.Test;
@@ -41,17 +41,8 @@ public class FileUriPolicyTest {
   }
 
   @Test
-  public void defaultPolicy_admitsEverythingButNeverSafeUris() {
-    FileUriPolicy policy = FileUriPolicy.defaultPolicy();
-
-    assertThat(policy.isAllowed(context("gs://bucket/f"))).isTrue();
-    assertThat(policy.isAllowed(context("https://example.com/f.png"))).isTrue();
-    // Unlike allowAll(), other schemes still pass until callers can configure a policy.
-    assertThat(policy.isAllowed(context("blobstore://test/file.pdf"))).isTrue();
-    assertThat(policy.isAllowed(context("files/abc-123"))).isTrue();
-    assertThat(policy.isAllowed(context("http://metadata.google.internal/x"))).isFalse();
-    assertThat(policy.isAllowed(context("file:///etc/passwd"))).isFalse();
-    assertThat(policy.onDisallowed()).isEqualTo(DisallowedAction.PLACEHOLDER);
+  public void defaultPolicy_deniesEveryUri() {
+    assertThat(FileUriPolicy.defaultPolicy()).isSameInstanceAs(FileUriPolicy.denyAll());
   }
 
   @Test
