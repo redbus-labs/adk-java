@@ -16,32 +16,28 @@
 
 package com.google.adk.models;
 
+import static com.google.adk.models.LocalModelServer.GENERATE_CONTENT_JSON;
+import static com.google.adk.models.LocalModelServer.headersSentToLocalServer;
 import static com.google.common.base.StandardSystemProperty.JAVA_VERSION;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.truth.Truth.assertThat;
-import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.Assume.assumeNotNull;
+import static org.junit.Assume.assumeTrue;
 
 import com.google.adk.models.FakeGeminiApi.Kind;
 import com.google.common.base.Splitter;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
-import com.google.common.net.InetAddresses;
 import com.google.genai.Client;
 import com.google.genai.types.ClientOptions;
 import com.google.genai.types.Content;
 import com.google.genai.types.GenerateContentConfig;
 import com.google.genai.types.HttpOptions;
+import com.google.genai.types.LiveConnectConfig;
 import com.google.genai.types.Part;
-import com.sun.net.httpserver.HttpServer;
-import java.io.OutputStream;
-import java.net.InetAddress;
-import java.net.InetSocketAddress;
 import java.util.Map;
-import java.util.Optional;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
-import java.util.function.Supplier;
 import okhttp3.Headers;
 import okhttp3.OkHttpClient;
 import org.junit.Test;
@@ -49,9 +45,9 @@ import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 
 /**
- * Tests the tracking headers sent on Gemini requests after the genai SDK merges them. Both {@code
- * user-agent} and {@code x-goog-api-client} carry one ADK tag and the Java version tag, whoever
- * built the client.
+ * Tests the tracking headers sent on Gemini requests and live handshakes after the genai SDK merges
+ * them. Both {@code user-agent} and {@code x-goog-api-client} carry one ADK tag and the Java
+ * version tag, whoever built the client.
  */
 @RunWith(JUnit4.class)
 public final class GeminiTrackingHeadersTest {
@@ -75,15 +71,19 @@ public final class GeminiTrackingHeadersTest {
   @Test
   public void generateContent_adkBuiltApiKeyClient_sendsTrackingHeaders() throws Exception {
     assertTrackingHeaders(
-        headersSentByAdkBuiltClient(() -> new Gemini("gemini-test", "test-api-key")),
+        headersSentToLocalServer(
+                url -> new Gemini("gemini-test", "test-api-key"), GENERATE_CONTENT_JSON)
+            ::getFirst,
         TrackingHeaders.ADK_TAG);
   }
 
   @Test
   public void generateContent_adkBuiltBuilderClient_sendsTrackingHeaders() throws Exception {
     assertTrackingHeaders(
-        headersSentByAdkBuiltClient(
-            () -> Gemini.builder().modelName("gemini-test").apiKey("test-api-key").build()),
+        headersSentToLocalServer(
+                url -> Gemini.builder().modelName("gemini-test").apiKey("test-api-key").build(),
+                GENERATE_CONTENT_JSON)
+            ::getFirst,
         TrackingHeaders.ADK_TAG);
   }
 
@@ -92,7 +92,9 @@ public final class GeminiTrackingHeadersTest {
     assumeNotNull(System.getenv("GOOGLE_API_KEY"));
 
     assertTrackingHeaders(
-        headersSentByAdkBuiltClient(() -> LlmRegistry.getLlm("gemini-tracking-headers-test")),
+        headersSentToLocalServer(
+                url -> LlmRegistry.getLlm("gemini-tracking-headers-test"), GENERATE_CONTENT_JSON)
+            ::getFirst,
         TrackingHeaders.ADK_TAG);
   }
 
@@ -103,8 +105,10 @@ public final class GeminiTrackingHeadersTest {
 
     // Empty credentials let the environment configure the backend, here the Gemini API key.
     assertTrackingHeaders(
-        headersSentByAdkBuiltClient(
-            () -> new Gemini("gemini-test", VertexCredentials.builder().build())),
+        headersSentToLocalServer(
+                url -> new Gemini("gemini-test", VertexCredentials.builder().build()),
+                GENERATE_CONTENT_JSON)
+            ::getFirst,
         TrackingHeaders.ADK_TAG);
   }
 
@@ -165,42 +169,124 @@ public final class GeminiTrackingHeadersTest {
     assertTrackingHeaders(headers::get, "google-adk/0.0.1");
   }
 
-  /**
-   * Sends one request through a {@link Gemini} that builds its own client pointed at a local server
-   * with {@link Client#setDefaultBaseUrls}, and returns the headers the server received.
-   */
-  private static Function<String, String> headersSentByAdkBuiltClient(
-      Supplier<? extends BaseLlm> model) throws Exception {
-    AtomicReference<com.sun.net.httpserver.Headers> received = new AtomicReference<>();
-    HttpServer server =
-        HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
-    server.createContext(
-        "/",
-        exchange -> {
-          received.set(exchange.getRequestHeaders());
-          byte[] body = GENERATE_CONTENT_JSON.getBytes(UTF_8);
-          exchange.getResponseHeaders().set("Content-Type", "application/json");
-          exchange.sendResponseHeaders(200, body.length);
-          try (OutputStream out = exchange.getResponseBody()) {
-            out.write(body);
-          }
-        });
-    server.start();
-    Optional<String> serverUrl =
-        Optional.of(
-            "http://"
-                + InetAddresses.toUriString(server.getAddress().getAddress())
-                + ":"
-                + server.getAddress().getPort());
-    // The environment can select Vertex AI instead of the Gemini API, so redirect both backends.
-    Client.setDefaultBaseUrls(serverUrl, serverUrl);
-    try {
-      generate(model.get(), request(), /* stream= */ false);
-      return name -> received.get().getFirst(name);
-    } finally {
-      Client.setDefaultBaseUrls(Optional.empty(), Optional.empty());
-      server.stop(0);
-    }
+  @Test
+  public void connect_callerClient_sendsTrackingHeaders() {
+    connect(new Gemini("gemini-test", api.client()), LiveConnectConfig.builder().build());
+
+    assertTrackingHeaders(onlyLiveConnectHeaders()::get, TrackingHeaders.ADK_TAG);
+  }
+
+  @Test
+  public void connect_vertexCallerClient_sendsTrackingHeaders() {
+    connect(new Gemini("gemini-test", api.vertexClient()), LiveConnectConfig.builder().build());
+
+    assertTrackingHeaders(onlyLiveConnectHeaders()::get, TrackingHeaders.ADK_TAG);
+  }
+
+  @Test
+  public void connect_callerClientUserAgent_isExtendedWithAdkTag() {
+    Client client =
+        api.client(
+            HttpOptions.builder().headers(ImmutableMap.of("user-agent", "my-app/1.0")).build());
+
+    connect(new Gemini("gemini-test", client), LiveConnectConfig.builder().build());
+
+    Headers headers = onlyLiveConnectHeaders();
+    assertThat(headers.get("user-agent")).endsWith(" my-app/1.0 " + TrackingHeaders.ADK_TAG);
+    assertTrackingHeaders(headers::get, TrackingHeaders.ADK_TAG);
+  }
+
+  @Test
+  public void connect_callerConnectionHeaders_areExtendedWithAdkTag() {
+    LiveConnectConfig config =
+        LiveConnectConfig.builder()
+            .httpOptions(
+                HttpOptions.builder()
+                    .headers(ImmutableMap.of("User-Agent", "my-app/1.0", "X-Custom", "v"))
+                    .build())
+            .build();
+
+    connect(new Gemini("gemini-test", api.client()), config);
+
+    Headers headers = onlyLiveConnectHeaders();
+    assertThat(headers.get("user-agent")).endsWith(" my-app/1.0 " + TrackingHeaders.ADK_TAG);
+    assertThat(headers.get("X-Custom")).isEqualTo("v");
+    assertTrackingHeaders(headers::get, TrackingHeaders.ADK_TAG);
+  }
+
+  @Test
+  public void connect_callerConnectionApiVersion_isKept() {
+    LiveConnectConfig config =
+        LiveConnectConfig.builder()
+            .httpOptions(HttpOptions.builder().apiVersion("v1alpha").build())
+            .build();
+
+    connect(new Gemini("gemini-test", api.client()), config);
+
+    assertThat(onlyLiveConnectPath()).contains(".v1alpha.");
+    assertTrackingHeaders(onlyLiveConnectHeaders()::get, TrackingHeaders.ADK_TAG);
+  }
+
+  @Test
+  public void connect_callerClientWithoutApiVersion_keepsTheDefaultApiVersion() {
+    String apiVersion = System.getenv("GOOGLE_GENAI_API_VERSION");
+    assumeTrue(apiVersion == null || apiVersion.isEmpty());
+
+    connect(new Gemini("gemini-test", api.client()), LiveConnectConfig.builder().build());
+
+    assertThat(onlyLiveConnectPath()).contains(".v1beta.");
+    assertTrackingHeaders(onlyLiveConnectHeaders()::get, TrackingHeaders.ADK_TAG);
+  }
+
+  @Test
+  public void connect_callerConnectionHeaderWithAdkTag_isNotExtended() {
+    LiveConnectConfig config =
+        LiveConnectConfig.builder()
+            .httpOptions(
+                HttpOptions.builder()
+                    .headers(ImmutableMap.of("X-Goog-Api-Client", "my-app/1.0 google-adk/0.0.1"))
+                    .build())
+            .build();
+
+    connect(new Gemini("gemini-test", api.client()), config);
+
+    assertThat(onlyLiveConnectHeaders().get("x-goog-api-client"))
+        .endsWith(" my-app/1.0 google-adk/0.0.1");
+  }
+
+  @Test
+  public void connect_clientSendingTrackingHeaders_isNotExtended() {
+    Client client =
+        api.client(
+            HttpOptions.builder()
+                .headers(TrackingHeaders.genAiSdkHeaders(/* includeRuntimeTag= */ false))
+                .build());
+
+    connect(
+        new Gemini("gemini-test", client, /* clientSendsTrackingHeaders= */ true),
+        LiveConnectConfig.builder().build());
+
+    assertTrackingHeaders(onlyLiveConnectHeaders()::get, TrackingHeaders.ADK_TAG);
+  }
+
+  /** Connects {@code gemini} with {@code config} and waits for the fake to refuse it. */
+  private static void connect(Gemini gemini, LiveConnectConfig config) {
+    BaseLlmConnection connection =
+        gemini.connect(LlmRequest.builder().liveConnectConfig(config).build());
+    connection.receive().test().awaitDone(5, SECONDS).assertError(Throwable.class);
+    connection.close();
+  }
+
+  private Headers onlyLiveConnectHeaders() {
+    ImmutableList<Headers> headers = api.headers(Kind.LIVE_CONNECT);
+    assertThat(headers).hasSize(1);
+    return headers.get(0);
+  }
+
+  private String onlyLiveConnectPath() {
+    ImmutableList<String> paths = api.paths(Kind.LIVE_CONNECT);
+    assertThat(paths).hasSize(1);
+    return paths.get(0);
   }
 
   private Client clientWithHeaders(Map<String, String> headers) {
@@ -262,8 +348,4 @@ public final class GeminiTrackingHeadersTest {
               .containsNoDuplicates();
         });
   }
-
-  private static final String GENERATE_CONTENT_JSON =
-      "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hi\"}]},"
-          + "\"finishReason\":\"STOP\"}]}";
 }

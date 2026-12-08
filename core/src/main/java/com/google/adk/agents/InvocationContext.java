@@ -90,6 +90,7 @@ public class InvocationContext {
   @Nullable private String branch;
   private BaseAgent agent;
   private final @Nullable Node node;
+  private final @Nullable LlmAgent rootAgentNode;
   private final @Nullable AgentModeOverride agentModeOverride;
   private final @Nullable String nodePath;
   private final @Nullable String isolationScope;
@@ -108,6 +109,7 @@ public class InvocationContext {
     this.invocationId = builder.resolveInvocationId();
     this.agent = builder.agent;
     this.node = builder.node;
+    this.rootAgentNode = builder.rootAgentNode;
     this.agentModeOverride = builder.agentModeOverride;
     this.nodePath = builder.nodePath;
     this.isolationScope = builder.isolationScope;
@@ -205,6 +207,17 @@ public class InvocationContext {
   @Experimental
   public Optional<Node> node() {
     return Optional.ofNullable(node);
+  }
+
+  /**
+   * Returns the {@link LlmAgent} passed as the app's root node, whose agent tree runs on the node
+   * path, or empty when the app has none.
+   *
+   * <p>This method is only for use by Agent Development Kit.
+   */
+  @Experimental
+  public Optional<LlmAgent> rootAgentNode() {
+    return Optional.ofNullable(rootAgentNode);
   }
 
   /**
@@ -652,7 +665,24 @@ public class InvocationContext {
     Set<String> scope = new HashSet<>();
     collectAgentNames(agent, scope);
     return hasUnansweredLongRunningCall(
-        events(/* currentInvocation= */ true, /* currentBranch= */ false), scope);
+        events(/* currentInvocation= */ true, /* currentBranch= */ false),
+        scope,
+        /* confirmationAnswers= */ true);
+  }
+
+  /**
+   * Returns whether a long-running call that {@code agent} made on this branch in this invocation
+   * is unanswered, so a run on another branch does not count. A response that asks to confirm the
+   * call is no answer to it.
+   *
+   * <p>This method is only for use by Agent Development Kit.
+   */
+  @Experimental
+  public boolean hasUnansweredLongRunningCallBy(BaseAgent agent) {
+    return hasUnansweredLongRunningCall(
+        events(/* currentInvocation= */ true, /* currentBranch= */ true),
+        ImmutableSet.of(agent.name()),
+        /* confirmationAnswers= */ false);
   }
 
   private static void collectAgentNames(BaseAgent agent, Set<String> names) {
@@ -667,10 +697,11 @@ public class InvocationContext {
   /**
    * Whether {@code events} hold a long-running call with no response. {@code scope} restricts which
    * authors' calls count; responses always count whoever authored them, since a resumed answer is
-   * authored by the user.
+   * authored by the user. {@code confirmationAnswers} says whether a response asking to confirm the
+   * call counts as its answer.
    */
   private static boolean hasUnansweredLongRunningCall(
-      ImmutableList<Event> events, Set<String> scope) {
+      ImmutableList<Event> events, Set<String> scope, boolean confirmationAnswers) {
     if (events.isEmpty()) {
       return false;
     }
@@ -694,7 +725,12 @@ public class InvocationContext {
     Set<String> answered = new HashSet<>();
     for (Event event : events) {
       for (FunctionResponse response : event.functionResponses()) {
-        response.id().ifPresent(answered::add);
+        response
+            .id()
+            .filter(id ->
+                confirmationAnswers
+                    || !event.actions().requestedToolConfirmations().containsKey(id))
+            .ifPresent(answered::add);
       }
     }
     return !answered.containsAll(awaited);
@@ -801,6 +837,7 @@ public class InvocationContext {
       this.invocationIdSet = true;
       this.agent = context.agent;
       this.node = context.node;
+      this.rootAgentNode = context.rootAgentNode;
       this.agentModeOverride = context.agentModeOverride;
       this.nodePath = context.nodePath;
       this.isolationScope = context.isolationScope;
@@ -838,6 +875,7 @@ public class InvocationContext {
     private boolean invocationIdSet;
     private BaseAgent agent;
     private @Nullable Node node;
+    private @Nullable LlmAgent rootAgentNode;
     private @Nullable AgentModeOverride agentModeOverride;
     private @Nullable String nodePath;
     private @Nullable String isolationScope;
@@ -964,6 +1002,18 @@ public class InvocationContext {
     @Experimental
     public Builder node(@Nullable Node node) {
       this.node = node;
+      return this;
+    }
+
+    /**
+     * Sets the {@link LlmAgent} passed as the app's root node, or null when the app has none.
+     *
+     * <p>This method is only for use by Agent Development Kit.
+     */
+    @CanIgnoreReturnValue
+    @Experimental
+    public Builder rootAgentNode(@Nullable LlmAgent rootAgentNode) {
+      this.rootAgentNode = rootAgentNode;
       return this;
     }
 
@@ -1197,6 +1247,7 @@ public class InvocationContext {
         && Objects.equals(invocationId, that.invocationId)
         && Objects.equals(agent, that.agent)
         && Objects.equals(node, that.node)
+        && Objects.equals(rootAgentNode, that.rootAgentNode)
         && Objects.equals(agentModeOverride, that.agentModeOverride)
         && Objects.equals(nodePath, that.nodePath)
         && Objects.equals(isolationScope, that.isolationScope)
@@ -1227,6 +1278,7 @@ public class InvocationContext {
         invocationId,
         agent,
         node,
+        rootAgentNode,
         agentModeOverride,
         nodePath,
         isolationScope,

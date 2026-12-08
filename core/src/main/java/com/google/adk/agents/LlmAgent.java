@@ -17,8 +17,10 @@
 package com.google.adk.agents;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static java.util.Objects.requireNonNullElse;
 import static java.util.stream.Collectors.joining;
 
@@ -47,6 +49,7 @@ import com.google.adk.agents.Callbacks.OnToolErrorCallbackBase;
 import com.google.adk.agents.Callbacks.OnToolErrorCallbackSync;
 import com.google.adk.agents.ConfigAgentUtils.ConfigurationException;
 import com.google.adk.annotations.Experimental;
+import com.google.adk.apps.App;
 import com.google.adk.codeexecutors.BaseCodeExecutor;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
@@ -61,8 +64,11 @@ import com.google.adk.sessions.Session;
 import com.google.adk.sessions.StateSchemaException;
 import com.google.adk.tools.BaseTool;
 import com.google.adk.tools.BaseToolset;
+import com.google.adk.workflow.Node;
+import com.google.adk.workflow.NodeConfig;
 import com.google.adk.workflow.NodeExecutionState;
 import com.google.adk.workflow.NodeInfo;
+import com.google.adk.workflow.RetryConfig;
 import com.google.adk.workflow.RunNodeConfig;
 import com.google.adk.workflow.WorkflowConfigurationException;
 import com.google.common.base.Preconditions;
@@ -89,6 +95,7 @@ import java.util.Arrays;
 import java.util.EnumMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -144,6 +151,7 @@ public class LlmAgent extends BaseAgent {
   private final Optional<String> outputKey;
   private final Optional<BaseCodeExecutor> codeExecutor;
   private final Optional<AgentMode> mode;
+  private final NodeConfig nodeConfig;
 
   private volatile Model resolvedModel;
   private final BaseLlmFlow llmFlow;
@@ -199,6 +207,7 @@ public class LlmAgent extends BaseAgent {
     this.toolsets = extractToolsets(this.toolsUnion);
     this.codeExecutor = Optional.ofNullable(builder.codeExecutor);
     this.mode = Optional.ofNullable(builder.mode);
+    this.nodeConfig = requireNonNullElse(builder.nodeConfig, NodeConfig.builder().build());
 
     this.llmFlow = determineLlmFlow();
 
@@ -244,6 +253,7 @@ public class LlmAgent extends BaseAgent {
     private String outputKey;
     private BaseCodeExecutor codeExecutor;
     private AgentMode mode;
+    private NodeConfig nodeConfig;
 
     @CanIgnoreReturnValue
     public Builder model(String model) {
@@ -620,15 +630,43 @@ public class LlmAgent extends BaseAgent {
 
     /**
      * Sets how this agent converses when it runs as a workflow node. An agent without a mode runs
-     * as {@link AgentMode#CHAT} when another agent in its tree sets a mode, and otherwise as it
-     * does outside a workflow. A {@link AgentMode#TASK} or {@link AgentMode#SINGLE_TURN} agent runs
-     * as a child node, so building its parent throws {@link IllegalArgumentException} if its name
-     * contains '.'.
+     * as {@link AgentMode#CHAT} when another agent in its tree sets a mode or its tree's root is
+     * the app's root node, and otherwise as it does outside a workflow. A {@link AgentMode#TASK} or
+     * {@link AgentMode#SINGLE_TURN} agent runs as a child node, so building its parent throws
+     * {@link IllegalArgumentException} if its name contains '.'.
      */
     @CanIgnoreReturnValue
     @Experimental
     public Builder mode(AgentMode mode) {
       this.mode = mode;
+      return this;
+    }
+
+    /**
+     * Sets the retry policy and timeout for each run of this agent as a workflow node. A timeout
+     * cuts the attempt short and fails it. A retry reruns the agent on the same session with a
+     * fresh {@link #maxSteps(int)} budget, keeping the failed attempt's events, state changes, and
+     * tool side effects. Set {@link RetryConfig#exceptions()} or {@link
+     * RetryConfig#exceptionClasses()} to retry only transient errors. In {@code runAsync}:
+     *
+     * <ul>
+     *   <li>{@link AgentMode#SINGLE_TURN}: timeout limits the turn on the node input (including its
+     *       model and tool calls); retry reruns that turn.
+     *   <li>{@link AgentMode#TASK}: timeout limits each turn's work on the task (including
+     *       delegated tasks), but not the wait for the user's next message; retry reruns that turn.
+     *   <li>{@link AgentMode#CHAT}: timeout limits each reply (including delegated tasks); retry
+     *       reruns that reply.
+     * </ul>
+     *
+     * <p>In {@code runLive}, this config has no effect in any mode because live runs do not run
+     * workflow nodes. In {@code runAsync}, it also applies to an agent set via {@link
+     * App.Builder#rootNode(Node)}; it has no effect under {@link App.Builder#rootAgent(BaseAgent)}
+     * or as a child of a {@link SequentialAgent}, {@link ParallelAgent}, or {@link LoopAgent}.
+     */
+    @CanIgnoreReturnValue
+    @Experimental
+    public Builder nodeConfig(NodeConfig nodeConfig) {
+      this.nodeConfig = checkNotNull(nodeConfig);
       return this;
     }
 
@@ -899,12 +937,11 @@ public class LlmAgent extends BaseAgent {
       }
       // Normal path: emit an end-of-agent checkpoint so a later run can skip this agent.
       AtomicBoolean paused = new AtomicBoolean(false);
-      return flow.doOnNext(
-              event -> {
-                if (invocationContext.shouldPauseInvocation(event)) {
-                  paused.set(true);
-                }
-              })
+      return flow.doOnNext(event -> {
+            if (invocationContext.shouldPauseInvocation(event)) {
+              paused.set(true);
+            }
+          })
           .concatWith(
               Flowable.defer(() -> {
                 // Only the checkpoint is withheld, as in Python; the flow still runs. A
@@ -913,7 +950,8 @@ public class LlmAgent extends BaseAgent {
                 // An open delegation leaves the agent unfinished too, so a resume re-enters it.
                 if (paused.get()
                     || invocationContext.lastEventsPauseInvocation()
-                    || Functions.leftADelegationUnanswered(invocationContext, delegationTools())) {
+                    || Functions.leftADelegationUnanswered(invocationContext, delegationTools())
+                    || waitsOnOwnCall(invocationContext)) {
                   return Flowable.empty();
                 }
                 return endOfAgentAndRecord(invocationContext);
@@ -1026,15 +1064,16 @@ public class LlmAgent extends BaseAgent {
     if (hasMode(AgentMode.TASK)) {
       return runTask(context, nodeInput);
     }
+    AgentMode nodeMode = nodeMode(context.invocationContext());
     // A chat agent that can delegate runs delegation rounds; one that can't runs one flow.
-    if (defaultMode() == AgentMode.CHAT
+    if (nodeMode == AgentMode.CHAT
         && toolsUnion.stream().anyMatch(TaskAgentTool.class::isInstance)) {
       return runWithDelegations(
           context,
           context.invocationContext().toBuilder().agentMode(this, AgentMode.CHAT).build(),
           /* finishTool= */ null);
     }
-    if (defaultMode() == AgentMode.CHAT) {
+    if (nodeMode == AgentMode.CHAT) {
       // Its flow stops at a handoff, and the workflow runs the target as its own node.
       return runAsNode(
           context, context.invocationContext().toBuilder().agentMode(this, AgentMode.CHAT).build());
@@ -1094,11 +1133,13 @@ public class LlmAgent extends BaseAgent {
    * agent until the model delegates tasks or ends; the delegated tasks then run as child nodes,
    * each in the scope of its call, and their answers start the next round. With a {@code
    * finishTool}, the run ends once a {@code finish_task} call succeeds; the flow stops at a handoff
-   * too, so the workflow runs the target as a node.
+   * too, once any delegations beside it answer, so the workflow runs the target as a node.
    */
   private Flowable<Event> runWithDelegations(
       Context context, InvocationContext agentContext, @Nullable FinishTaskTool finishTool) {
     return Flowable.defer(() -> {
+      // A node starts with its parent's author, such as a workflow's, so this agent takes it over.
+      context.requireNodeState().eventAuthor(name());
       ImmutableMap<String, BaseTool> tools =
           toolsUnion.stream()
               .filter(BaseTool.class::isInstance)
@@ -1106,18 +1147,17 @@ public class LlmAgent extends BaseAgent {
               .collect(
                   toImmutableMap(BaseTool::name, Function.identity(), (first, unused) -> first));
       // A task resumes only its own delegations; a chat agent's may sit in any scope.
-      ImmutableList<FunctionCall> pending =
-          unansweredDelegations(context, tools, /* ownScopeOnly= */ finishTool != null);
+      boolean ownScopeOnly = finishTool != null;
+      ImmutableList<FunctionCall> pending = unansweredDelegations(context, tools, ownScopeOnly);
       Map<TaskState, List<FunctionCall>> byState = new EnumMap<>(TaskState.class);
       for (FunctionCall call : pending) {
         byState.computeIfAbsent(taskState(context, call), unused -> new ArrayList<>()).add(call);
       }
-      // A failed task gets an error answer, so the agent goes on without running it again.
+      // A failed task and the transfer its step held back get error answers; the model goes on.
+      List<FunctionCall> failed = byState.getOrDefault(TaskState.FAILED, ImmutableList.of());
       Flowable<Event> answers =
-          answerWithError(
-                  context,
-                  byState.getOrDefault(TaskState.FAILED, ImmutableList.of()),
-                  "The delegated task failed.")
+          answerWithError(context, failed, "The delegated task failed.")
+              .concatWith(rejectTransfersBeside(context, failed, ownScopeOnly))
               .concatWith(
                   answerDelegations(
                       context, byState.getOrDefault(TaskState.RUNNABLE, ImmutableList.of())));
@@ -1125,9 +1165,23 @@ public class LlmAgent extends BaseAgent {
       if (byState.containsKey(TaskState.WAITING)) {
         return answers;
       }
+      DelegationRun run = new DelegationRun(context, agentContext, tools, finishTool);
+      // A rerun for a task's reply runs the flow, whose step pauses on the agent's own open call.
       return answers.concatWith(
-          delegationRounds(new DelegationRun(context, agentContext, tools, finishTool)));
+          Flowable.defer(() ->
+              unansweredDeferredTransfer(context, tools, ownScopeOnly)
+                  .map(transfer -> handOffAfterDelegations(run, transfer))
+                  .orElseGet(() -> delegationRounds(run))));
     });
+  }
+
+  /**
+   * Returns whether this agent, running with a mode, still waits on a long-running call it made, as
+   * when it ran again for a reply to its task.
+   */
+  private boolean waitsOnOwnCall(InvocationContext invocationContext) {
+    return invocationContext.agentMode(this).isPresent()
+        && invocationContext.hasUnansweredLongRunningCallBy(this);
   }
 
   /** Returns this agent's task delegation tools, keyed by name. */
@@ -1159,7 +1213,9 @@ public class LlmAgent extends BaseAgent {
     Event latest = null;
     boolean finished = false;
     for (Event event : context.invocationContext().session().immutableEvents()) {
-      if (event.isolationScope().filter(callId::equals).isPresent()) {
+      // A summary in the scope says nothing about the task's own run, as in Python.
+      if (event.isolationScope().filter(callId::equals).isPresent()
+          && event.actions().compaction().isEmpty()) {
         latest = event;
         finished |= finishesTask(event);
       }
@@ -1196,10 +1252,14 @@ public class LlmAgent extends BaseAgent {
     }
   }
 
+  /** A handoff that waits for the delegations beside it, with the responses that make it. */
+  private record DeferredTransfer(ImmutableList<Part> responses, String target) {}
+
   /** What one delegation round has seen so far. */
   private static final class DelegationRound {
     ImmutableList<FunctionCall> delegations = ImmutableList.of();
     ImmutableList<FunctionCall> rejectedCalls = ImmutableList.of();
+    @Nullable DeferredTransfer deferredTransfer;
     final Set<String> pendingLongRunningCalls = new HashSet<>();
     boolean ended;
     boolean handedOff;
@@ -1215,7 +1275,8 @@ public class LlmAgent extends BaseAgent {
               .takeWhile(
                   event -> round.delegations.isEmpty() || !startsModelStep(event, run.branch()))
               .map(event -> roundEvent(run, round, event))
-              .takeUntil((Event event) -> round.ended);
+              .takeUntil((Optional<Event> unused) -> round.ended)
+              .concatMap(Flowable::fromOptional);
       return roundEvents.concatWith(
           Flowable.defer(() -> {
             if (round.handedOff) {
@@ -1228,30 +1289,37 @@ public class LlmAgent extends BaseAgent {
             return rejectCalls(context, round.rejectedCalls)
                 .concatWith(answerDelegations(context, round.delegations))
                 .concatWith(
-                    Flowable.defer(() ->
-                        round.pendingLongRunningCalls.isEmpty()
-                                && maxSteps
-                                    .map(max -> run.agentContext().stepsTaken(this) < max)
-                                    .orElse(true)
-                            ? delegationRounds(run)
-                            : Flowable.empty()));
+                    Flowable.defer(() -> {
+                      // A long-running call beside the handoff holds it, as it holds the round.
+                      if (round.deferredTransfer != null) {
+                        return round.pendingLongRunningCalls.isEmpty()
+                            ? handOffAfterDelegations(run, round.deferredTransfer)
+                            : Flowable.empty();
+                      }
+                      return round.pendingLongRunningCalls.isEmpty()
+                              && maxSteps
+                                  .map(max -> run.agentContext().stepsTaken(this) < max)
+                                  .orElse(true)
+                          ? delegationRounds(run)
+                          : Flowable.empty();
+                    }));
           }));
     });
   }
 
   /**
    * Returns {@code event} as one round emits it, updating {@code round}: after the model delegates,
-   * the round keeps only that step's tool responses, and a task run ends on the {@code finish_task}
-   * response that succeeds.
+   * the round keeps only that step's tool responses, holding back a handoff's until the delegations
+   * answer, and a task run ends on the {@code finish_task} response that succeeds.
    */
-  private Event roundEvent(DelegationRun run, DelegationRound round, Event event) {
+  private Optional<Event> roundEvent(DelegationRun run, DelegationRound round, Event event) {
     Context context = run.context();
     Map<String, BaseTool> tools = run.tools();
     FinishTaskTool finishTool = run.finishTool();
     AtomicReference<Map<String, Object>> finishArgs = run.finishArgs();
     // A sub-agent's events, such as a single-turn tool's, pass through; its calls are not ours.
     if (!isOwnStep(event, run.branch())) {
-      return event;
+      return Optional.of(event);
     }
     // A partial chunk never runs its calls, and its IDs can differ from the final one's.
     if (!event.partial().orElse(false)) {
@@ -1269,7 +1337,8 @@ public class LlmAgent extends BaseAgent {
       // The tools' responses end the step, unless they answered every delegation, so the model
       // is not called again while a delegation is open.
       round.ended = !round.delegations.isEmpty() && !event.functionResponses().isEmpty();
-      return FinishTaskTool.withRejectedResponses(event);
+      Event kept = FinishTaskTool.withRejectedResponses(event);
+      return round.delegations.isEmpty() ? Optional.of(kept) : deferringTransfer(kept, round);
     }
     ImmutableList<FunctionCall> delegations = taskDelegationsIn(event, tools);
     if (finishTool != null) {
@@ -1286,7 +1355,7 @@ public class LlmAgent extends BaseAgent {
         round.ended = true;
         Object output = finishTool.taskOutput(finishArgs.get());
         if (output == null) {
-          return event;
+          return Optional.of(event);
         }
         if (outputKey().isPresent()) {
           var unused = context.state().put(outputKey().get(), output);
@@ -1296,18 +1365,18 @@ public class LlmAgent extends BaseAgent {
             outputSchema()
                 .map(schema -> SchemaUtils.valueWithDefaults(output, schema))
                 .orElse(output);
-        return event.toBuilder().output(nodeOutput).build();
+        return Optional.of(event.toBuilder().output(nodeOutput).build());
       }
     }
     if (handsOff(event)) {
       round.handedOff = true;
-      return event;
+      return Optional.of(event);
     }
     round.delegations = delegations;
     if (!round.delegations.isEmpty()) {
-      // A call no tool runs, such as a transfer, must not run with the step's tools, so the step
-      // ends before them and every other call is answered with an error. Python instead runs the
-      // other calls and answers only an unknown tool with an error.
+      // A call no tool runs, such as an unknown tool, must not run with the step's tools, so the
+      // step ends before them and every other call is answered with an error. Python instead runs
+      // the other calls and answers only an unknown tool with an error.
       if (!callsNoToolRuns(event, tools).isEmpty()) {
         round.rejectedCalls = callsBesideDelegations(event, round.delegations);
         round.ended = true;
@@ -1317,24 +1386,24 @@ public class LlmAgent extends BaseAgent {
       }
     }
 
-    return event;
+    return Optional.of(event);
   }
 
   /**
-   * Returns the calls in {@code event} that no tool of this agent answers, such as a {@code
-   * transfer_to_agent} beside a delegation, which the delegation's round answers with an error.
+   * Returns the calls in {@code event} that no tool of this agent answers, such as an unknown tool
+   * beside a delegation, which the delegation's round answers with an error. An offered {@code
+   * transfer_to_agent} runs, and its handoff waits for the delegations.
    */
   private ImmutableList<FunctionCall> callsNoToolRuns(Event event, Map<String, BaseTool> tools) {
+    boolean transferOffered = !transferTargets().isEmpty();
     // A toolset's tools are resolved per request, so they are known only by the step's own tools.
-    if (toolsUnion.stream().anyMatch(BaseToolset.class::isInstance)) {
-      return event.functionCalls().stream()
-          .filter(call -> call.id().filter(id -> !id.isEmpty()).isPresent())
-          .filter(call -> call.name().filter(TRANSFER_TO_AGENT_TOOL::equals).isPresent())
-          .collect(toImmutableList());
-    }
+    boolean toolsKnown = toolsUnion.stream().noneMatch(BaseToolset.class::isInstance);
     return event.functionCalls().stream()
         .filter(call -> call.id().filter(id -> !id.isEmpty()).isPresent())
-        .filter(call -> call.name().map(tools::get).isEmpty())
+        .filter(call -> {
+          boolean transfer = call.name().filter(TRANSFER_TO_AGENT_TOOL::equals).isPresent();
+          return transfer ? !transferOffered : toolsKnown && call.name().map(tools::get).isEmpty();
+        })
         .collect(toImmutableList());
   }
 
@@ -1386,6 +1455,217 @@ public class LlmAgent extends BaseAgent {
         .filter(entry -> !answered.contains(entry.getKey()))
         .map(Map.Entry::getValue)
         .collect(toImmutableList());
+  }
+
+  /** Returns the {@code transfer_to_agent} calls in {@code event}. */
+  private static ImmutableList<FunctionCall> transferCallsIn(Event event) {
+    return event.functionCalls().stream()
+        .filter(call -> call.name().filter(TRANSFER_TO_AGENT_TOOL::equals).isPresent())
+        .filter(call -> call.id().filter(id -> !id.isEmpty()).isPresent())
+        .collect(toImmutableList());
+  }
+
+  /**
+   * Returns the latest {@code transfer_to_agent} call this agent made beside task delegations, once
+   * every other call of its step has answered, as the handoff it defers. With {@code ownScopeOnly},
+   * only calls made in this node's scope count. A call made by another run still in progress is
+   * that run's.
+   */
+  private Optional<DeferredTransfer> unansweredDeferredTransfer(
+      Context context, Map<String, BaseTool> tools, boolean ownScopeOnly) {
+    NodeExecutionState nodeState = context.requireNodeState();
+    Optional<String> nodeScope = nodeState.isolationScope();
+    Event latest = null;
+    Set<String> answered = new HashSet<>();
+    for (Event event : context.invocationContext().session().immutableEvents()) {
+      boolean inScope = !ownScopeOnly || event.isolationScope().equals(nodeScope);
+      boolean delegatorRuns =
+          event.nodeInfo().map(NodeInfo::path).filter(nodeState::otherRunInProgress).isPresent();
+      if (name().equals(event.author())
+          && inScope
+          && !delegatorRuns
+          && !taskDelegationsIn(event, tools).isEmpty()
+          && !transferCallsIn(event).isEmpty()) {
+        latest = event;
+      }
+      event.functionResponses().forEach(response -> response.id().ifPresent(answered::add));
+    }
+    if (latest == null) {
+      return Optional.empty();
+    }
+    ImmutableList<FunctionCall> transfers = transferCallsIn(latest);
+    ImmutableSet<String> transferIds =
+        transfers.stream().map(call -> call.id().orElseThrow()).collect(toImmutableSet());
+    // The step's other calls, such as a single-turn agent's that waits on the user, answer first.
+    boolean othersAnswered =
+        latest.functionCalls().stream()
+            .flatMap(call -> call.id().stream())
+            .filter(id -> !id.isEmpty() && !transferIds.contains(id))
+            .allMatch(answered::contains);
+    // An answered transfer already ran, or was turned down, so it doesn't hand off again.
+    return othersAnswered && transferIds.stream().noneMatch(answered::contains)
+        ? deferredTransferOf(transfers)
+        : Optional.empty();
+  }
+
+  /**
+   * Returns the handoff that the unanswered {@code transfer_to_agent} {@code calls} of one step
+   * make, if this agent offers transfers; as in one turn, the last target wins and every call gets
+   * a response. As in Kotlin, a callback's redirect or response is kept only within one turn. The
+   * workflow checks the target as it does for any handoff.
+   */
+  private Optional<DeferredTransfer> deferredTransferOf(List<FunctionCall> calls) {
+    if (transferTargets().isEmpty()) {
+      return Optional.empty();
+    }
+    String target = null;
+    for (FunctionCall call : calls) {
+      if (call.args().orElse(ImmutableMap.of()).get("agent_name") instanceof String name) {
+        target = name;
+      }
+    }
+    if (target == null) {
+      return Optional.empty();
+    }
+    ImmutableList<Part> responses =
+        calls.stream()
+            .map(call ->
+                Part.builder()
+                    .functionResponse(
+                        FunctionResponse.builder()
+                            .id(call.id().orElseThrow())
+                            .name(TRANSFER_TO_AGENT_TOOL)
+                            .response(ImmutableMap.of())
+                            .build())
+                    .build())
+            .collect(toImmutableList());
+    return Optional.of(new DeferredTransfer(responses, target));
+  }
+
+  /**
+   * Returns {@code event} without the {@code transfer_to_agent} responses of the handoff it makes,
+   * which {@code round} keeps until the delegations answer, or empty when nothing else is left.
+   */
+  private Optional<Event> deferringTransfer(Event event, DelegationRound round) {
+    if (!handsOff(event)) {
+      return Optional.of(event);
+    }
+    List<Part> parts = event.content().flatMap(Content::parts).orElse(ImmutableList.of());
+    ImmutableList<Part> transferResponses =
+        parts.stream().filter(LlmAgent::isTransferResponse).collect(toImmutableList());
+    if (transferResponses.isEmpty()) {
+      return Optional.of(event);
+    }
+    EventActions rest = event.actions().toBuilder().transferToAgent(null).build();
+    if (!event.actions().requestedToolConfirmations().isEmpty()) {
+      // A held-back handoff would skip the confirmed tool, so the transfer answers with an error.
+      ImmutableList<Part> answered =
+          parts.stream()
+              .map(part -> isTransferResponse(part) ? transferError(part) : part)
+              .collect(toImmutableList());
+      return Optional.of(
+          event.toBuilder()
+              .content(event.content().get().toBuilder().parts(answered).build())
+              .actions(rest)
+              .build());
+    }
+    round.deferredTransfer =
+        new DeferredTransfer(transferResponses, event.actions().transferToAgent().get());
+    if (transferResponses.size() == parts.size()) {
+      // A tool's state or artifact writes still go out, without the held-back responses.
+      return rest.stateDelta().isEmpty() && rest.artifactDelta().isEmpty()
+          ? Optional.empty()
+          : Optional.of(event.toBuilder().content(null).actions(rest).build());
+    }
+    ImmutableList<Part> kept =
+        parts.stream().filter(part -> !isTransferResponse(part)).collect(toImmutableList());
+    return Optional.of(
+        event.toBuilder()
+            .content(event.content().get().toBuilder().parts(kept).build())
+            .actions(rest)
+            .build());
+  }
+
+  private static boolean isTransferResponse(Part part) {
+    return part.functionResponse()
+        .flatMap(FunctionResponse::name)
+        .filter(TRANSFER_TO_AGENT_TOOL::equals)
+        .isPresent();
+  }
+
+  /**
+   * Answers with an error the unanswered {@code transfer_to_agent} calls of this agent's steps that
+   * delegated any of {@code failed}, so the handoff they held back doesn't run on a later turn.
+   */
+  private Flowable<Event> rejectTransfersBeside(
+      Context context, List<FunctionCall> failed, boolean ownScopeOnly) {
+    if (failed.isEmpty()) {
+      return Flowable.empty();
+    }
+    ImmutableSet<String> failedIds =
+        failed.stream().map(call -> call.id().orElseThrow()).collect(toImmutableSet());
+    NodeExecutionState nodeState = context.requireNodeState();
+    Optional<String> nodeScope = nodeState.isolationScope();
+    Set<String> transferIds = new LinkedHashSet<>();
+    Set<String> answered = new HashSet<>();
+    for (Event event : context.invocationContext().session().immutableEvents()) {
+      boolean inScope = !ownScopeOnly || event.isolationScope().equals(nodeScope);
+      boolean delegatorRuns =
+          event.nodeInfo().map(NodeInfo::path).filter(nodeState::otherRunInProgress).isPresent();
+      if (name().equals(event.author())
+          && inScope
+          && !delegatorRuns
+          && event.functionCalls().stream()
+              .anyMatch(call -> call.id().filter(failedIds::contains).isPresent())) {
+        transferCallsIn(event).forEach(call -> transferIds.add(call.id().orElseThrow()));
+      }
+      event.functionResponses().forEach(response -> response.id().ifPresent(answered::add));
+    }
+    ImmutableList<Part> errors =
+        transferIds.stream()
+            .filter(id -> !answered.contains(id))
+            .map(LlmAgent::transferError)
+            .collect(toImmutableList());
+    return errors.isEmpty()
+        ? Flowable.empty()
+        : asUser(context, functionResponseEvent(context, Role.USER, errors).build());
+  }
+
+  /** Returns {@code part}, a {@code transfer_to_agent} response, as an error that runs nothing. */
+  private static Part transferError(Part part) {
+    return transferError(part.functionResponse().orElseThrow().id().orElseThrow());
+  }
+
+  /** Returns an error response to the {@code transfer_to_agent} call {@code callId}. */
+  private static Part transferError(String callId) {
+    return Part.builder()
+        .functionResponse(
+            FunctionResponse.builder()
+                .id(callId)
+                .name(TRANSFER_TO_AGENT_TOOL)
+                .response(
+                    ImmutableMap.of(
+                        "error",
+                        "transfer_to_agent did not run because another call in the same turn"
+                            + " didn't finish. Call it again if it is still needed."))
+                .build())
+        .build();
+  }
+
+  /**
+   * Emits the responses of a {@code transfer} that waited for this agent's delegations and ends the
+   * run at its handoff, so the workflow runs the target agent as a node.
+   */
+  private Flowable<Event> handOffAfterDelegations(DelegationRun run, DeferredTransfer transfer) {
+    Event response =
+        functionResponseEvent(run.context(), name(), transfer.responses())
+            .actions(EventActions.builder().transferToAgent(transfer.target()).build())
+            .build();
+    // As a handoff in the flow does, this one finishes the agent, so a resume does not re-enter it.
+    InvocationContext agentContext = run.agentContext();
+    return Flowable.just(response)
+        .concatWith(
+            agentContext.isResumable() ? endOfAgentAndRecord(agentContext) : Flowable.empty());
   }
 
   /** Runs the task agent each delegation names and emits the response that answers the call. */
@@ -1465,26 +1745,28 @@ public class LlmAgent extends BaseAgent {
     } else {
       response.put("output", output);
     }
+    Part part =
+        Part.builder()
+            .functionResponse(
+                FunctionResponse.builder()
+                    .id(call.id().orElseThrow())
+                    .name(call.name().orElseThrow())
+                    .response(response)
+                    .build())
+            .build();
+    return functionResponseEvent(context, Role.USER, ImmutableList.of(part)).build();
+  }
+
+  /** Returns a builder for an event of {@code author} that holds the function {@code responses}. */
+  private static Event.Builder functionResponseEvent(
+      Context context, String author, List<Part> responses) {
     InvocationContext invocationContext = context.invocationContext();
     return Event.builder()
         .id(invocationContext.newUuid())
         .invocationId(invocationContext.invocationId())
-        .author(Role.USER)
-        .content(
-            Content.builder()
-                .role(Role.USER)
-                .parts(
-                    Part.builder()
-                        .functionResponse(
-                            FunctionResponse.builder()
-                                .id(call.id().orElseThrow())
-                                .name(call.name().orElseThrow())
-                                .response(response)
-                                .build())
-                        .build())
-                .build())
-        .timestamp(invocationContext.now().toEpochMilli())
-        .build();
+        .author(author)
+        .content(Content.builder().role(Role.USER).parts(responses).build())
+        .timestamp(invocationContext.now().toEpochMilli());
   }
 
   /** Returns whether {@code event} starts a model step of this agent's own on {@code branch}. */
@@ -1549,8 +1831,9 @@ public class LlmAgent extends BaseAgent {
 
   /**
    * Returns {@code true} for a {@link AgentMode#CHAT} or {@link AgentMode#TASK} agent, whose node
-   * stays open across turns until it produces an output. An agent without a mode is a chat agent
-   * when another agent in its tree sets a mode.
+   * stays open across turns until it produces an output. After it finishes a turn, a resume runs it
+   * again only for an answer to its calls or a user reply meant for it or one of its tasks. An
+   * agent without a mode is a chat agent when another agent in its tree sets a mode.
    */
   @Experimental
   @Override
@@ -1852,6 +2135,25 @@ public class LlmAgent extends BaseAgent {
     return setsMode(rootAgent()) ? AgentMode.CHAT : null;
   }
 
+  /** Returns the mode this agent runs in as a node in {@code context}, as {@link #runNode} says. */
+  private @Nullable AgentMode nodeMode(InvocationContext context) {
+    AgentMode defaultMode = defaultMode();
+    return defaultMode == null && runsTreeAsNodes(this, context) ? AgentMode.CHAT : defaultMode;
+  }
+
+  /**
+   * Returns whether the agents in {@code agent}'s tree run as workflow nodes in {@code context}:
+   * one in the tree sets a mode, or the tree's root is the app's root node.
+   *
+   * <p>This method is only for use by Agent Development Kit.
+   */
+  @Experimental
+  public static boolean runsTreeAsNodes(BaseAgent agent, @Nullable InvocationContext context) {
+    BaseAgent root = agent.rootAgent();
+    return setsMode(root)
+        || (context != null && context.rootAgentNode().filter(root::equals).isPresent());
+  }
+
   /**
    * Returns whether {@code agent} runs as a {@link AgentMode#TASK} workflow node in {@code
    * context}, so it ends its task with {@code finish_task}. A task agent run any other way runs as
@@ -1925,8 +2227,8 @@ public class LlmAgent extends BaseAgent {
 
   /**
    * Returns whether a task's own run wrote {@code event}: its node path ends at its author, and it
-   * is the run whose scope the event carries, where a task node's scope is its node path and a
-   * delegated task's is its run ID.
+   * is a run whose scope the event carries, where a task node's scope is its node path, kept by a
+   * later run it was handed back to, and a delegated task's is its run ID.
    */
   private static boolean authoredByTaskRun(Event event) {
     Optional<NodeInfo> nodeInfo = event.nodeInfo();
@@ -1934,9 +2236,17 @@ public class LlmAgent extends BaseAgent {
       return false;
     }
     Optional<String> scope = event.isolationScope();
-    return scope.isEmpty()
-        || nodeInfo.get().path().equals(scope.get())
-        || nodeInfo.get().runId().equals(scope);
+    if (scope.isEmpty() || nodeInfo.get().runId().equals(scope)) {
+      return true;
+    }
+    String path = nodeInfo.get().path();
+    return path.equals(scope.get()) || withoutRunId(path).equals(withoutRunId(scope.get()));
+  }
+
+  /** Returns {@code nodePath} without the run ID of its last segment. */
+  private static String withoutRunId(String nodePath) {
+    int at = nodePath.lastIndexOf('@');
+    return at > nodePath.lastIndexOf('/') ? nodePath.substring(0, at) : nodePath;
   }
 
   /**
@@ -1951,8 +2261,11 @@ public class LlmAgent extends BaseAgent {
   }
 
   private static boolean setsMode(BaseAgent agent) {
-    return (agent instanceof LlmAgent llmAgent && llmAgent.mode.isPresent())
-        || agent.subAgents().stream().anyMatch(LlmAgent::setsMode);
+    // Reads mode() rather than the field, so a mock agent, whose fields stay null, is safe.
+    return (agent instanceof LlmAgent llmAgent
+            && llmAgent.mode() != null
+            && llmAgent.mode().isPresent())
+        || (agent.subAgents() != null && agent.subAgents().stream().anyMatch(LlmAgent::setsMode));
   }
 
   public Single<List<BaseTool>> tools() {
@@ -2113,6 +2426,12 @@ public class LlmAgent extends BaseAgent {
   @Override
   public Optional<Schema> outputSchema() {
     return outputSchema;
+  }
+
+  /** Returns the retry policy and per-attempt timeout this agent uses as a workflow node. */
+  @Override
+  public NodeConfig config() {
+    return nodeConfig;
   }
 
   /**
