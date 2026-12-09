@@ -28,6 +28,14 @@
 
     <dependencyManagement>
         <dependencies>
+            <!-- Align brotli4j with 1.24.0; Quarkus 3.30.6 BOM still resolves an older version -->
+            <dependency>
+                <groupId>com.aayushatharva.brotli4j</groupId>
+                <artifactId>brotli4j-bom</artifactId>
+                <version>1.24.0</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
             <dependency>
                 <groupId>io.quarkus.platform</groupId>
                 <artifactId>quarkus-bom</artifactId>
