@@ -147,12 +147,22 @@ public final class BedrockBaseLMTest {
             tools);
 
     assertThat(request.modelId()).isEqualTo("model-id");
+    assertThat(request.additionalModelRequestFields()).isNull();
     assertThat(request.messages()).hasSize(3);
     assertThat(request.messages().get(1).content().get(0).toolUse().name()).isEqualTo("search");
     assertThat(request.messages().get(2).content().get(0).toolResult().toolUseId())
         .isEqualTo("tool-1");
     assertThat(request.toolConfig().tools()).hasSize(1);
     assertThat(request.system().get(0).text()).isEqualTo("system");
+  }
+
+  @Test
+  public void buildSdkConverseRequest_leavesLunaEffortToApplication() {
+    ConverseRequest request =
+        BedrockBaseLM.buildSdkConverseRequest(
+            "global.openai.gpt-5.6-luna", new JSONArray(), new JSONArray(), null);
+
+    assertThat(request.additionalModelRequestFields()).isNull();
   }
 
   @Test
@@ -188,6 +198,9 @@ public final class BedrockBaseLMTest {
     assertThat(json.getJSONObject("usage").getInt("totalTokens")).isEqualTo(16);
     assertThat(json.getJSONObject("usage").getInt("cacheReadInputTokens")).isEqualTo(10);
     assertThat(json.getJSONObject("usage").getInt("cacheWriteInputTokens")).isEqualTo(3);
+    assertThat(BedrockBaseLM.getUsageMetadata(json).promptTokenCount()).hasValue(15);
+    // Preserve the provider total rather than recalculating it from individual fields.
+    assertThat(BedrockBaseLM.getUsageMetadata(json).totalTokenCount()).hasValue(16);
     assertThat(BedrockBaseLM.getUsageMetadata(json).cachedContentTokenCount()).hasValue(10);
     JSONObject toolUse =
         json.getJSONObject("output")
@@ -206,6 +219,7 @@ public final class BedrockBaseLMTest {
           @Override
           public CompletableFuture<Void> converseStream(
               ConverseStreamRequest request, ConverseStreamResponseHandler handler) {
+            assertThat(request.additionalModelRequestFields()).isNull();
             List<ConverseStreamOutput> events =
                 List.of(
                     DefaultContentBlockDelta.builder()
@@ -232,9 +246,9 @@ public final class BedrockBaseLMTest {
                             TokenUsage.builder()
                                 .inputTokens(2)
                                 .cacheReadInputTokens(5773)
-                                .cacheWriteInputTokens(0)
+                                .cacheWriteInputTokens(13)
                                 .outputTokens(132)
-                                .totalTokens(5907)
+                                .totalTokens(5920)
                                 .build())
                         .build());
             handler.onEventStream(
@@ -269,7 +283,7 @@ public final class BedrockBaseLMTest {
           public void close() {}
         };
     BedrockBaseLM model =
-        new BedrockBaseLM("model-id") {
+        new BedrockBaseLM("global.openai.gpt-5.6-luna") {
           @Override
           BedrockRuntimeAsyncClient createBedrockRuntimeAsyncClient() {
             return client;
@@ -279,7 +293,7 @@ public final class BedrockBaseLMTest {
     List<LlmResponse> responses =
         model
             .createAwsSdkStreamingResponse(
-                "model-id",
+                "global.openai.gpt-5.6-luna",
                 new JSONArray(),
                 new JSONArray()
                     .put(
@@ -300,6 +314,111 @@ public final class BedrockBaseLMTest {
     assertThat(finalParts.get(1).functionCall().get().name()).hasValue("search");
     assertThat(finalParts.get(1).functionCall().get().args().get()).containsEntry("from", "BLR");
     assertThat(responses.get(1).usageMetadata().get().cachedContentTokenCount()).hasValue(5773);
+    assertThat(responses.get(1).usageMetadata().get().promptTokenCount()).hasValue(5788);
+    assertThat(responses.get(1).usageMetadata().get().candidatesTokenCount()).hasValue(132);
+    assertThat(responses.get(1).usageMetadata().get().totalTokenCount()).hasValue(5920);
+    assertThat(responses.get(1).customMetadata().get().get(0).key())
+        .hasValue("bedrock.cacheWriteInputTokens");
+    assertThat(responses.get(1).customMetadata().get().get(0).stringValue()).hasValue("13");
+  }
+
+  @Test
+  public void nonStreamingResponse_preservesCacheWritesSeparatelyFromCacheReads() {
+    BedrockBaseLM model =
+        new BedrockBaseLM("test-model") {
+          @Override
+          public JSONObject callLLMChat(
+              String model, JSONArray system, JSONArray messages, JSONArray tools) {
+            return new JSONObject()
+                .put(
+                    "output",
+                    new JSONObject()
+                        .put(
+                            "message",
+                            new JSONObject()
+                                .put(
+                                    "content",
+                                    new JSONArray().put(new JSONObject().put("text", "hello")))))
+                .put(
+                    "usage",
+                    new JSONObject()
+                        .put("inputTokens", 2)
+                        .put("cacheWriteInputTokens", 1628)
+                        .put("outputTokens", 27)
+                        .put("totalTokens", 1657));
+          }
+        };
+
+    LlmResponse response =
+        model.generateContent(LlmRequest.builder().build(), false).blockingFirst();
+
+    assertThat(response.usageMetadata().get().promptTokenCount()).hasValue(1630);
+    assertThat(response.usageMetadata().get().cachedContentTokenCount()).isEmpty();
+    assertThat(response.customMetadata().get().get(0).key())
+        .hasValue("bedrock.cacheWriteInputTokens");
+    assertThat(response.customMetadata().get().get(0).stringValue()).hasValue("1628");
+  }
+
+  @Test
+  public void usageMetadata_cacheWriteIncludesFullPromptWithoutReportingACacheRead() {
+    var metadata =
+        BedrockBaseLM.getUsageMetadata(
+            new JSONObject()
+                .put(
+                    "usage",
+                    new JSONObject()
+                        .put("inputTokens", 2)
+                        .put("cacheReadInputTokens", 0)
+                        .put("cacheWriteInputTokens", 1628)
+                        .put("outputTokens", 27)
+                        .put("totalTokens", 1657)));
+
+    assertThat(metadata.promptTokenCount()).hasValue(1630);
+    assertThat(metadata.candidatesTokenCount()).hasValue(27);
+    assertThat(metadata.totalTokenCount()).hasValue(1657);
+    assertThat(metadata.cachedContentTokenCount().orElse(0)).isEqualTo(0);
+  }
+
+  @Test
+  public void usageMetadata_missingTotalIncludesCacheReadsAndWrites() {
+    var metadata =
+        BedrockBaseLM.getUsageMetadata(
+            new JSONObject()
+                .put(
+                    "usage",
+                    new JSONObject()
+                        .put("input_tokens", 2)
+                        .put("cache_read_input_tokens", 10)
+                        .put("cache_write_input_tokens", 3)
+                        .put("output_tokens", 4)));
+
+    assertThat(metadata.promptTokenCount()).hasValue(15);
+    assertThat(metadata.totalTokenCount()).hasValue(19);
+    assertThat(metadata.cachedContentTokenCount()).hasValue(10);
+  }
+
+  @Test
+  public void usageMetadata_cacheWriteOnlyStillProducesMetadata() {
+    var metadata =
+        BedrockBaseLM.getUsageMetadata(
+            new JSONObject().put("usage", new JSONObject().put("cacheWriteInputTokens", 1628)));
+
+    assertThat(metadata).isNotNull();
+    assertThat(metadata.promptTokenCount()).hasValue(1628);
+    assertThat(metadata.totalTokenCount()).hasValue(1628);
+  }
+
+  @Test
+  public void usageMetadata_noCachingPreservesCounts() {
+    var metadata =
+        BedrockBaseLM.getUsageMetadata(
+            new JSONObject()
+                .put("usage", new JSONObject().put("inputTokens", 10).put("outputTokens", 4)));
+
+    assertThat(metadata.promptTokenCount()).hasValue(10);
+    assertThat(metadata.candidatesTokenCount()).hasValue(4);
+    assertThat(metadata.totalTokenCount()).hasValue(14);
+    assertThat(metadata.cachedContentTokenCount()).isEmpty();
   }
 
   @Test
