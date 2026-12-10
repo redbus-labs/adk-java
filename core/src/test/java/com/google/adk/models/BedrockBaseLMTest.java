@@ -157,16 +157,12 @@ public final class BedrockBaseLMTest {
   }
 
   @Test
-  public void buildSdkConverseRequest_setsLowEffortForLuna() {
+  public void buildSdkConverseRequest_leavesLunaEffortToApplication() {
     ConverseRequest request =
         BedrockBaseLM.buildSdkConverseRequest(
             "global.openai.gpt-5.6-luna", new JSONArray(), new JSONArray(), null);
 
-    assertThat(request.additionalModelRequestFields())
-        .isEqualTo(
-            Document.fromMap(
-                Map.of(
-                    "reasoning", Document.fromMap(Map.of("effort", Document.fromString("low"))))));
+    assertThat(request.additionalModelRequestFields()).isNull();
   }
 
   @Test
@@ -223,15 +219,7 @@ public final class BedrockBaseLMTest {
           @Override
           public CompletableFuture<Void> converseStream(
               ConverseStreamRequest request, ConverseStreamResponseHandler handler) {
-            assertThat(
-                    request
-                        .additionalModelRequestFields()
-                        .asMap()
-                        .get("reasoning")
-                        .asMap()
-                        .get("effort")
-                        .asString())
-                .isEqualTo("low");
+            assertThat(request.additionalModelRequestFields()).isNull();
             List<ConverseStreamOutput> events =
                 List.of(
                     DefaultContentBlockDelta.builder()

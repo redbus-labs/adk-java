@@ -621,10 +621,6 @@ public class BedrockBaseLM extends BaseLlm {
       String model, JSONArray system, JSONArray messages, JSONArray tools) {
     ConverseRequest.Builder builder =
         ConverseRequest.builder().modelId(model).messages(toSdkMessages(messages));
-    if ("global.openai.gpt-5.6-luna".equals(model)) {
-      builder.additionalModelRequestFields(
-          toDocument(Map.of("reasoning", Map.of("effort", "low"))));
-    }
     List<SystemContentBlock> systemBlocks = toSdkSystem(system);
     if (!systemBlocks.isEmpty()) {
       builder.system(systemBlocks);
@@ -641,9 +637,6 @@ public class BedrockBaseLM extends BaseLlm {
     ConverseRequest request = buildSdkConverseRequest(model, system, messages, tools);
     ConverseStreamRequest.Builder builder =
         ConverseStreamRequest.builder().modelId(model).messages(request.messages());
-    if (request.additionalModelRequestFields() != null) {
-      builder.additionalModelRequestFields(request.additionalModelRequestFields());
-    }
     if (request.hasSystem()) {
       builder.system(request.system());
     }
