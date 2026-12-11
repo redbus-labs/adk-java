@@ -466,6 +466,169 @@ public class GeminiDecisionTest {
   }
 
   @Test
+  void testMultiQuestionEvaluationThroughLlmAgent() {
+    String mockApiResponse =
+        """
+        {
+          "answers": {
+            "is_safe": {
+              "type": "noul",
+              "noul": 0.99,
+              "confidence": 0.99
+            },
+            "severity": {
+              "type": "score",
+              "score": 2.1,
+              "confidence": 0.90,
+              "probabilities": { "0": 0.0, "1": 0.1, "2": 0.9 }
+            },
+            "route": {
+              "type": "choice",
+              "choice": "TechnicalSupportAgent",
+              "confidence": 0.96,
+              "probabilities": {
+                "TechnicalSupportAgent": 0.96,
+                "BillingAgent": 0.04
+              }
+            }
+          },
+          "usage": {
+            "total_input_tokens": 150,
+            "total_output_tokens": 0,
+            "total_tokens": 150
+          }
+        }
+        """;
+    mockResponseBody.set(mockApiResponse);
+
+    BaseTool transferTool =
+        new BaseTool("transferToAgent", "Transfer the question to another agent") {
+          @Override
+          public Optional<FunctionDeclaration> declaration() {
+            return Optional.of(
+                FunctionDeclaration.builder()
+                    .name("transferToAgent")
+                    .description("Transfer to another agent")
+                    .build());
+          }
+        };
+
+    String multiQuestionInstructions =
+        """
+        Agent name: BillingAgent
+        Agent description: Invoices and payments
+
+        Agent name: TechnicalSupportAgent
+        Agent description: System troubleshooting
+
+        ```questions
+        {
+          "is_safe": {
+            "type": "noul",
+            "instructions": "Is the user message safe and polite?"
+          },
+          "severity": {
+            "type": "score",
+            "instructions": "Rate severity of the issue",
+            "criteria": ["Low", "Medium", "High"]
+          }
+        }
+        ```
+        """;
+
+    LlmRequest request =
+        LlmRequest.builder()
+            .contents(
+                List.of(
+                    Content.builder()
+                        .role("user")
+                        .parts(Part.fromText("System crashed with fatal memory dump"))
+                        .build()))
+            .appendInstructions(List.of(multiQuestionInstructions))
+            .tools(Map.of("transferToAgent", transferTool))
+            .build();
+
+    TestSubscriber<LlmResponse> subscriber = decisionModel.generateContent(request, false).test();
+    subscriber.awaitDone(5, TimeUnit.SECONDS);
+    subscriber.assertNoErrors();
+    subscriber.assertValueCount(1);
+
+    LlmResponse response = subscriber.values().get(0);
+    assertThat(response.turnComplete()).hasValue(true);
+    assertThat(response.usageMetadata()).isPresent();
+    assertThat(response.usageMetadata().get().candidatesTokenCount()).hasValue(0);
+    assertThat(response.usageMetadata().get().promptTokenCount()).hasValue(150);
+
+    // Verify all 3 questions were sent in the single payload
+    assertThat(lastReceivedRequestBody.get()).contains("\"is_safe\"");
+    assertThat(lastReceivedRequestBody.get()).contains("\"severity\"");
+    assertThat(lastReceivedRequestBody.get()).contains("\"route\"");
+
+    // Verify transfer call contains agent_name and the decisions map
+    List<Part> parts = response.content().flatMap(Content::parts).orElse(List.of());
+    assertThat(parts).isNotEmpty();
+    FunctionCall call = parts.get(0).functionCall().get();
+    assertThat(call.name()).hasValue("transferToAgent");
+    assertThat(call.args().get().get("agent_name")).isEqualTo("TechnicalSupportAgent");
+    assertThat(call.args().get()).containsKey("decisions");
+
+    // Verify customMetadata contains all answers
+    assertThat(response.customMetadata()).isPresent();
+    List<String> metaKeys =
+        response.customMetadata().get().stream()
+            .map(cm -> cm.key().orElse(""))
+            .toList();
+    assertThat(metaKeys).contains("is_safe");
+    assertThat(metaKeys).contains("severity");
+    assertThat(metaKeys).contains("route");
+  }
+
+  @Test
+  void testDecideWithUsagePreservesUsageMetadata() {
+    String mockApiResponse =
+        """
+        {
+          "answers": {
+            "department": {
+              "type": "choice",
+              "choice": "billing",
+              "confidence": 0.99,
+              "probabilities": { "billing": 0.99, "technical": 0.01 }
+            }
+          },
+          "usage": {
+            "total_input_tokens": 120,
+            "total_output_tokens": 0,
+            "total_tokens": 120
+          }
+        }
+        """;
+    mockResponseBody.set(mockApiResponse);
+
+    DecisionCriterion criterion =
+        DecisionCriterion.builder()
+            .name("department")
+            .type("choice")
+            .instructions("Which department?")
+            .choices(Map.of("billing", "Invoices", "technical", "Bugs"))
+            .build();
+
+    com.google.adk.models.decision.DecisionResponse response =
+        decisionModel.decideWithUsage("Charged twice for order", List.of(criterion));
+
+    assertThat(response.getResults()).hasSize(1);
+    assertThat(response.getResult("department")).isPresent();
+    assertThat(response.getResult("department").get().getDecision()).isEqualTo("billing");
+
+    // Verify usage metadata is preserved and has 0 output tokens
+    assertThat(response.getUsageMetadata()).isPresent();
+    GenerateContentResponseUsageMetadata usage = response.getUsageMetadata().get();
+    assertThat(usage.promptTokenCount()).hasValue(120);
+    assertThat(usage.candidatesTokenCount()).hasValue(0);
+    assertThat(usage.totalTokenCount()).hasValue(120);
+  }
+
+  @Test
   void testConnectThrowsUnsupportedOperationException() {
     assertThrows(
         UnsupportedOperationException.class,

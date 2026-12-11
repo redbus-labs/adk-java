@@ -4,8 +4,10 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.adk.models.decision.DecisionCriterion;
+import com.google.adk.models.decision.DecisionResponse;
 import com.google.adk.models.decision.DecisionResult;
 import com.google.adk.models.decision.IDecisionModel;
+import com.google.adk.tools.BaseTool;
 import com.google.genai.types.Blob;
 import com.google.genai.types.Content;
 import com.google.genai.types.FileData;
@@ -15,15 +17,16 @@ import com.google.genai.types.FunctionDeclaration;
 import com.google.genai.types.GenerateContentResponseUsageMetadata;
 import com.google.genai.types.ModalityTokenCount;
 import com.google.genai.types.Part;
-import com.google.genai.types.Tool;
 import io.reactivex.rxjava3.core.Flowable;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -40,8 +43,8 @@ import org.slf4j.LoggerFactory;
  * Native implementation of the Google Gemini Decisions API ({@code gemini-decision-1}) extending
  * {@link BaseLlm} and implementing {@link IDecisionModel}.
  *
- * <p>The Decisions API evaluates typed questions ({@code choice}, {@code noul}, {@code score}) over
- * shared text, JSON, and multimodal inputs in a single forward pass, producing calibrated
+ * <p>The Decisions API evaluates typed questions ({@code choice}, {@code noul}, {@code score})
+ * over shared text, JSON, and multimodal inputs in a single forward pass, producing calibrated
  * probabilities with strictly 0 output tokens.
  */
 public class GeminiDecision extends BaseLlm implements IDecisionModel {
@@ -83,7 +86,8 @@ public class GeminiDecision extends BaseLlm implements IDecisionModel {
     this(modelName, apiKey, endpoint, sharedHttpClient);
   }
 
-  public GeminiDecision(String modelName, String apiKey, String endpoint, OkHttpClient httpClient) {
+  public GeminiDecision(
+      String modelName, String apiKey, String endpoint, OkHttpClient httpClient) {
     super(modelName != null && !modelName.isBlank() ? modelName : DEFAULT_MODEL);
     this.apiKey = apiKey;
     this.endpoint = endpoint != null && !endpoint.isBlank() ? endpoint : DEFAULT_ENDPOINT;
@@ -149,8 +153,7 @@ public class GeminiDecision extends BaseLlm implements IDecisionModel {
 
   @Override
   public Flowable<LlmResponse> generateContent(LlmRequest llmRequest, boolean stream) {
-    // If a tool execution just completed in previous step and returned a terminal result,
-    // emit empty response to prevent infinite loops.
+    // Prevent infinite tool loops if a terminal direct tool response just completed
     if (hasRecentCompletedToolResponse(llmRequest)) {
       logger.debug("Tool completed in previous step; emitting terminal response to stop turn.");
       return Flowable.just(
@@ -260,45 +263,86 @@ public class GeminiDecision extends BaseLlm implements IDecisionModel {
 
     payload.put("input", inputList);
 
-    // 2. Build questions map
-    Map<String, Object> questions = new HashMap<>();
-    if (targets.choices.size() >= 2) {
-      Map<String, Object> routeQuestion = new HashMap<>();
-      routeQuestion.put("type", "choice");
-      String instructions =
-          llmRequest
-              .getFirstSystemInstruction()
-              .orElse("Select the most appropriate agent or tool to handle this request.");
-      routeQuestion.put("instructions", instructions);
+    // 2. Build questions map: extract custom multi-questions from instructions if defined
+    Map<String, Object> questions = extractCustomQuestionsFromInstructions(llmRequest);
 
-      // Validate & cap options to max 255 and option key <= 128 chars
-      Map<String, String> criteriaMap = new HashMap<>();
-      int count = 0;
-      for (Map.Entry<String, String> entry : targets.choices.entrySet()) {
-        if (count >= 255) {
-          break;
+    // If "route" is not in custom questions and we have candidate choices, add "route"
+    if (!questions.containsKey("route")) {
+      if (targets.choices.size() >= 2) {
+        Map<String, Object> routeQuestion = new HashMap<>();
+        routeQuestion.put("type", "choice");
+        String instructions =
+            llmRequest
+                .getFirstSystemInstruction()
+                .orElse("Select the most appropriate agent or tool to handle this request.");
+        routeQuestion.put("instructions", instructions);
+
+        Map<String, String> criteriaMap = new HashMap<>();
+        int count = 0;
+        for (Map.Entry<String, String> entry : targets.choices.entrySet()) {
+          if (count >= 255) {
+            break;
+          }
+          String optKey = entry.getKey();
+          if (optKey.length() > 128) {
+            optKey = optKey.substring(0, 128);
+          }
+          criteriaMap.put(optKey, entry.getValue());
+          count++;
         }
-        String optKey = entry.getKey();
-        if (optKey.length() > 128) {
-          optKey = optKey.substring(0, 128);
-        }
-        criteriaMap.put(optKey, entry.getValue());
-        count++;
+        routeQuestion.put("criteria", criteriaMap);
+        questions.put("route", routeQuestion);
+      } else if (questions.isEmpty()) {
+        // Default binary question if no questions defined at all
+        Map<String, Object> defaultQuestion = new HashMap<>();
+        defaultQuestion.put("type", "noul");
+        String instructions =
+            llmRequest.getFirstSystemInstruction().orElse("Does the user request require action?");
+        defaultQuestion.put("instructions", instructions);
+        questions.put("is_actionable", defaultQuestion);
       }
-      routeQuestion.put("criteria", criteriaMap);
-      questions.put("route", routeQuestion);
-    } else {
-      // Binary check if fewer than 2 choices exist
-      Map<String, Object> defaultQuestion = new HashMap<>();
-      defaultQuestion.put("type", "noul");
-      String instructions =
-          llmRequest.getFirstSystemInstruction().orElse("Does the user request require action?");
-      defaultQuestion.put("instructions", instructions);
-      questions.put("is_actionable", defaultQuestion);
     }
 
     payload.put("questions", questions);
     return payload;
+  }
+
+  private Map<String, Object> extractCustomQuestionsFromInstructions(LlmRequest llmRequest) {
+    Map<String, Object> customQuestions = new HashMap<>();
+    StringBuilder sb = new StringBuilder();
+    for (String si : llmRequest.getSystemInstructions()) {
+      sb.append(si).append("\n");
+    }
+    String text = sb.toString();
+    if (text.isBlank()) {
+      return customQuestions;
+    }
+
+    // Matches embedded JSON questions block: ```questions ... ``` or ```json:questions ... ```
+    Pattern p = Pattern.compile("```(?:json:)?questions\\s*\\n(.*?)\\n```", Pattern.DOTALL);
+    Matcher m = p.matcher(text);
+    if (m.find()) {
+      try {
+        JsonNode node = objectMapper.readTree(m.group(1).trim());
+        if (node.isObject()) {
+          var fields = node.fields();
+          while (fields.hasNext()) {
+            var entry = fields.next();
+            String qKey = entry.getKey().trim();
+            if (qKey.matches("[A-Za-z0-9_\\-]+") && qKey.length() <= 64) {
+              Map<String, Object> qMap =
+                  objectMapper.convertValue(
+                      entry.getValue(), new TypeReference<Map<String, Object>>() {});
+              customQuestions.put(qKey, qMap);
+            }
+          }
+        }
+      } catch (Exception e) {
+        logger.debug("Could not parse embedded questions JSON block: {}", e.getMessage());
+      }
+    }
+
+    return customQuestions;
   }
 
   private String resolveMediaBlockType(String mime) {
@@ -326,14 +370,10 @@ public class GeminiDecision extends BaseLlm implements IDecisionModel {
 
     // 1. Inspect registered tools (Map<String, BaseTool>)
     if (llmRequest.tools() != null) {
-      for (Map.Entry<String, com.google.adk.tools.BaseTool> entry :
-          llmRequest.tools().entrySet()) {
+      for (Map.Entry<String, BaseTool> entry : llmRequest.tools().entrySet()) {
         String name = entry.getKey();
-        com.google.adk.tools.BaseTool bt = entry.getValue();
-        String desc =
-            bt.declaration()
-                .flatMap(FunctionDeclaration::description)
-                .orElse("");
+        BaseTool bt = entry.getValue();
+        String desc = bt.declaration().flatMap(FunctionDeclaration::description).orElse("");
 
         if ("transferToAgent".equalsIgnoreCase(name)
             || "transfer_to_agent".equalsIgnoreCase(name)) {
@@ -415,15 +455,25 @@ public class GeminiDecision extends BaseLlm implements IDecisionModel {
 
     boolean matchedTool = false;
     double topConfidence = 0.0;
-    String topOutcome = "";
     Map<String, Object> probabilitiesMap = new HashMap<>();
+    Map<String, Object> allAnswersMap = new HashMap<>();
+
+    if (answersNode.isObject()) {
+      var it = answersNode.fields();
+      while (it.hasNext()) {
+        var entry = it.next();
+        allAnswersMap.put(
+            entry.getKey(),
+            objectMapper.convertValue(
+                entry.getValue(), new TypeReference<Map<String, Object>>() {}));
+      }
+    }
 
     if (answersNode.isObject() && answersNode.has("route")) {
       JsonNode routeAnswer = answersNode.path("route");
       String selectedChoice = routeAnswer.path("choice").asText();
       double confidence = routeAnswer.path("confidence").asDouble();
       topConfidence = confidence;
-      topOutcome = selectedChoice;
 
       Map<String, Object> callArgs = new HashMap<>();
       callArgs.put("confidence", confidence);
@@ -434,6 +484,11 @@ public class GeminiDecision extends BaseLlm implements IDecisionModel {
             .fields()
             .forEachRemaining(e -> probabilitiesMap.put(e.getKey(), e.getValue().asDouble()));
         callArgs.put("probabilities", probabilitiesMap);
+      }
+
+      // Preserve all evaluated decisions for downstream agent context
+      if (allAnswersMap.size() > 1) {
+        callArgs.put("decisions", allAnswersMap);
       }
 
       if (!selectedChoice.isBlank()) {
@@ -472,16 +527,32 @@ public class GeminiDecision extends BaseLlm implements IDecisionModel {
       }
     }
 
-    // Non-routing use case: If no subagents or tools matched, return decision as text content
+    // Non-routing use cases: emit decision results directly as content text
     if (!matchedTool) {
-      if (answersNode.has("route") && answersNode.path("route").has("choice")) {
+      if (answersNode.isObject() && answersNode.size() > 1) {
+        try {
+          parts.add(Part.fromText(objectMapper.writeValueAsString(allAnswersMap)));
+        } catch (Exception e) {
+          parts.add(Part.fromText(answersNode.toString()));
+        }
+      } else if (answersNode.has("route") && answersNode.path("route").has("choice")) {
         parts.add(Part.fromText(answersNode.path("route").path("choice").asText()));
       } else if (answersNode.has("is_actionable")) {
         JsonNode ans = answersNode.path("is_actionable");
         double noul = ans.path("noul").asDouble();
         parts.add(Part.fromText(noul >= 0.5 ? "true" : "false"));
         topConfidence = ans.path("confidence").asDouble();
-        topOutcome = String.valueOf(noul);
+      } else if (answersNode.isObject() && answersNode.size() == 1) {
+        var singleAns = answersNode.elements().next();
+        if (singleAns.has("choice")) {
+          parts.add(Part.fromText(singleAns.path("choice").asText()));
+        } else if (singleAns.has("noul")) {
+          parts.add(Part.fromText(singleAns.path("noul").asDouble() >= 0.5 ? "true" : "false"));
+        } else if (singleAns.has("score")) {
+          parts.add(Part.fromText(String.valueOf(singleAns.path("score").asDouble())));
+        } else {
+          parts.add(Part.fromText(answersNode.toString()));
+        }
       } else {
         parts.add(Part.fromText(answersNode.toString()));
       }
@@ -494,6 +565,26 @@ public class GeminiDecision extends BaseLlm implements IDecisionModel {
             .turnComplete(true)
             .modelVersion(model())
             .finishReason(new FinishReason(FinishReason.Known.STOP));
+
+    if (!allAnswersMap.isEmpty()) {
+      List<com.google.genai.types.CustomMetadata> metaList = new ArrayList<>();
+      for (Map.Entry<String, Object> entry : allAnswersMap.entrySet()) {
+        try {
+          metaList.add(
+              com.google.genai.types.CustomMetadata.builder()
+                  .key(entry.getKey())
+                  .stringValue(objectMapper.writeValueAsString(entry.getValue()))
+                  .build());
+        } catch (Exception e) {
+          metaList.add(
+              com.google.genai.types.CustomMetadata.builder()
+                  .key(entry.getKey())
+                  .stringValue(String.valueOf(entry.getValue()))
+                  .build());
+        }
+      }
+      responseBuilder.customMetadata(metaList);
+    }
 
     // Map token usage metadata (strictly 0 output tokens)
     JsonNode usageNode = root.path("usage");
@@ -536,7 +627,6 @@ public class GeminiDecision extends BaseLlm implements IDecisionModel {
     if (last.parts().isPresent()) {
       for (Part p : last.parts().get()) {
         if (p.functionResponse().isPresent()) {
-          // A tool response just completed; check if it was a non-transfer tool
           String fnName = p.functionResponse().get().name().orElse("");
           if (!"transferToAgent".equalsIgnoreCase(fnName)
               && !"transfer_to_agent".equalsIgnoreCase(fnName)) {
@@ -566,9 +656,6 @@ public class GeminiDecision extends BaseLlm implements IDecisionModel {
     return "";
   }
 
-  /**
-   * Generically populates tool arguments from the user query without domain-specific hardcoding.
-   */
   private void populateGenericToolArguments(
       String toolName, Map<String, Object> callArgs, LlmRequest llmRequest) {
     String userQuery = extractFirstUserText(llmRequest);
@@ -577,7 +664,7 @@ public class GeminiDecision extends BaseLlm implements IDecisionModel {
     }
 
     if (llmRequest.tools() != null && llmRequest.tools().containsKey(toolName)) {
-      com.google.adk.tools.BaseTool bt = llmRequest.tools().get(toolName);
+      BaseTool bt = llmRequest.tools().get(toolName);
       if (bt != null && bt.declaration().isPresent()) {
         FunctionDeclaration fd = bt.declaration().get();
         if (fd.parameters().isPresent()) {
@@ -612,10 +699,56 @@ public class GeminiDecision extends BaseLlm implements IDecisionModel {
 
   @Override
   public List<DecisionResult> decide(String state, List<DecisionCriterion> criteria) {
+    return decideWithUsage(state, criteria).getResults();
+  }
+
+  @Override
+  public List<DecisionResult> decide(List<Content> contents, List<DecisionCriterion> criteria) {
+    return decideWithUsage(contents, criteria).getResults();
+  }
+
+  @Override
+  public DecisionResponse decideWithUsage(String state, List<DecisionCriterion> criteria) {
+    List<Content> contents = Collections.emptyList();
+    if (state != null && !state.isBlank()) {
+      contents = List.of(Content.builder().role("user").parts(Part.fromText(state)).build());
+    }
+    return decideWithUsage(contents, criteria);
+  }
+
+  @Override
+  public DecisionResponse decideWithUsage(
+      List<Content> contents, List<DecisionCriterion> criteria) {
     try {
       Map<String, Object> payload = new HashMap<>();
       payload.put("model", model());
-      payload.put("input", state != null ? state : "");
+
+      // Map contents to input
+      List<Object> inputList = new ArrayList<>();
+      if (contents != null) {
+        for (Content c : contents) {
+          if (c.parts().isPresent()) {
+            for (Part p : c.parts().get()) {
+              if (p.text().isPresent() && !p.text().get().isBlank()) {
+                inputList.add(Map.of("type", "text", "text", p.text().get()));
+              } else if (p.inlineData().isPresent()) {
+                Blob b = p.inlineData().get();
+                String mime = b.mimeType().orElse("image/jpeg");
+                String b64 = b.data().map(bytes -> Base64.getEncoder().encodeToString(bytes)).orElse("");
+                inputList.add(Map.of("type", resolveMediaBlockType(mime), "mime_type", mime, "data", b64));
+              } else if (p.fileData().isPresent()) {
+                FileData fd = p.fileData().get();
+                String mime = fd.mimeType().orElse("application/pdf");
+                inputList.add(Map.of("type", resolveMediaBlockType(mime), "mime_type", mime, "uri", fd.fileUri().orElse("")));
+              }
+            }
+          }
+        }
+      }
+      if (inputList.isEmpty()) {
+        inputList.add(Map.of("type", "text", "text", ""));
+      }
+      payload.put("input", inputList);
 
       Map<String, Object> questions = new HashMap<>();
       for (DecisionCriterion c : criteria) {
@@ -632,14 +765,11 @@ public class GeminiDecision extends BaseLlm implements IDecisionModel {
           qDef.put("instructions", c.getInstructions());
         }
 
-        // Correct criteria formatting per question type
         if ("score".equals(type)) {
-          // Spec requirement: JSON array of non-empty strings ordered lowest to highest
           if (c.getScoreLevels() != null && !c.getScoreLevels().isEmpty()) {
             qDef.put("criteria", c.getScoreLevels());
           }
         } else if ("noul".equals(type)) {
-          // Spec requirement: optional true_description and false_description map
           Map<String, String> noulCriteria = new HashMap<>();
           if (c.getTrueDescription() != null) {
             noulCriteria.put("true_description", c.getTrueDescription());
@@ -651,7 +781,6 @@ public class GeminiDecision extends BaseLlm implements IDecisionModel {
             qDef.put("criteria", noulCriteria);
           }
         } else {
-          // 'choice': Map of option_id -> description
           if (c.getChoices() != null && !c.getChoices().isEmpty()) {
             qDef.put("criteria", c.getChoices());
           }
@@ -727,7 +856,21 @@ public class GeminiDecision extends BaseLlm implements IDecisionModel {
             results.add(dr);
           }
         }
-        return results;
+
+        GenerateContentResponseUsageMetadata usageMetadata = null;
+        JsonNode usageNode = root.path("usage");
+        if (usageNode.isObject()) {
+          int inTok = usageNode.path("total_input_tokens").asInt(0);
+          int outTok = usageNode.path("total_output_tokens").asInt(0);
+          usageMetadata =
+              GenerateContentResponseUsageMetadata.builder()
+                  .promptTokenCount(inTok)
+                  .candidatesTokenCount(outTok)
+                  .totalTokenCount(inTok + outTok)
+                  .build();
+        }
+
+        return new DecisionResponse(results, usageMetadata);
       }
     } catch (Exception e) {
       throw new RuntimeException("Failed to execute Gemini Decisions API", e);
