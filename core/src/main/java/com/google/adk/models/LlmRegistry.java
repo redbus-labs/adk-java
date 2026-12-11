@@ -60,6 +60,13 @@ public final class LlmRegistry {
 
   /** Registers default LLM factories, e.g. for Gemini models. */
   static {
+    registerLlm("gemini-decision-.*", GeminiDecision::new);
+    registerLlm(
+        "GeminiDecision\\|.*",
+        modelName -> {
+          String actualModel = modelName.split("\\|", 2)[1];
+          return new GeminiDecision(actualModel);
+        });
     registerLlm("gemini-.*", modelName -> Gemini.builder().modelName(modelName).build());
     registerLlm("gemma-.*", modelName -> Gemma.builder().modelName(modelName).build());
     registerLlm("apigee/.*", modelName -> ApigeeLlm.builder().modelName(modelName).build());
