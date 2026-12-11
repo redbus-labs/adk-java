@@ -24,8 +24,10 @@ import com.google.adk.models.decision.DecisionCriterion;
 import com.google.adk.models.decision.DecisionResult;
 import com.google.adk.tools.BaseTool;
 import com.google.genai.types.Content;
+import com.google.genai.types.FileData;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionDeclaration;
+import com.google.genai.types.GenerateContentResponseUsageMetadata;
 import com.google.genai.types.Part;
 import com.sun.net.httpserver.HttpServer;
 import io.reactivex.rxjava3.subscribers.TestSubscriber;
@@ -100,51 +102,50 @@ public class GeminiDecisionTest {
   }
 
   @Test
-  void testRoutingWithCandidateToolsMapsToFunctionCall() throws Exception {
+  void testRoutingWithCandidateToolsMapsToFunctionCall() {
     String mockApiResponse =
         """
         {
           "answers": {
             "route": {
               "type": "choice",
-              "choice": "PlanningAgent",
+              "choice": "search_buses",
               "probabilities": {
-                "PlanningAgent": 0.94,
-                "FAQAgent": 0.04,
-                "MyTrips": 0.02
+                "search_buses": 0.98,
+                "cancel_ticket": 0.02
               },
-              "confidence": 0.94
+              "confidence": 0.98
             }
           },
           "usage": {
-            "total_input_tokens": 120,
+            "total_input_tokens": 85,
             "total_output_tokens": 0,
-            "total_tokens": 120
+            "total_tokens": 85
           }
         }
         """;
     mockResponseBody.set(mockApiResponse);
 
-    BaseTool planningTool =
-        new BaseTool("PlanningAgent", "Handles bus searches and multi-leg routes") {
+    BaseTool tool1 =
+        new BaseTool("search_buses", "Search available buses on route") {
           @Override
           public Optional<FunctionDeclaration> declaration() {
             return Optional.of(
                 FunctionDeclaration.builder()
-                    .name("PlanningAgent")
-                    .description("Handles bus searches and multi-leg routes")
+                    .name("search_buses")
+                    .description("Search available buses on route")
                     .build());
           }
         };
 
-    BaseTool faqTool =
-        new BaseTool("FAQAgent", "Answers generic policy and bus questions") {
+    BaseTool tool2 =
+        new BaseTool("cancel_ticket", "Cancel user booking") {
           @Override
           public Optional<FunctionDeclaration> declaration() {
             return Optional.of(
                 FunctionDeclaration.builder()
-                    .name("FAQAgent")
-                    .description("Answers generic policy and bus questions")
+                    .name("cancel_ticket")
+                    .description("Cancel user booking")
                     .build());
           }
         };
@@ -155,48 +156,189 @@ public class GeminiDecisionTest {
                 List.of(
                     Content.builder()
                         .role("user")
-                        .parts(Part.fromText("Show buses from Bangalore to Chennai tomorrow"))
+                        .parts(Part.fromText("Find buses to Bangalore tomorrow"))
                         .build()))
-            .appendInstructions(
-                List.of(
-                    "You are a router.\n- PlanningAgent: Custom routing description for planning.\n- FAQAgent: Custom FAQ description."))
-            .tools(Map.of("PlanningAgent", planningTool, "FAQAgent", faqTool))
+            .tools(Map.of("search_buses", tool1, "cancel_ticket", tool2))
             .build();
 
     TestSubscriber<LlmResponse> subscriber = decisionModel.generateContent(request, false).test();
-
     subscriber.awaitDone(5, TimeUnit.SECONDS);
     subscriber.assertNoErrors();
     subscriber.assertValueCount(1);
 
     LlmResponse response = subscriber.values().get(0);
-    assertThat(response.partial()).hasValue(false);
     assertThat(response.turnComplete()).hasValue(true);
     assertThat(response.modelVersion()).hasValue("gemini-decision-1");
 
-    // Must contain a FunctionCall for PlanningAgent
+    // Output tokens must strictly be 0
+    assertThat(response.usageMetadata()).isPresent();
+    GenerateContentResponseUsageMetadata usage = response.usageMetadata().get();
+    assertThat(usage.promptTokenCount()).hasValue(85);
+    assertThat(usage.candidatesTokenCount()).hasValue(0);
+
+    // Verify it generated a FunctionCall to the selected tool
     List<Part> parts = response.content().flatMap(Content::parts).orElse(List.of());
     assertThat(parts).isNotEmpty();
     assertThat(parts.get(0).functionCall()).isPresent();
-
     FunctionCall call = parts.get(0).functionCall().get();
-    assertThat(call.name()).hasValue("PlanningAgent");
-    assertThat(call.args()).isPresent();
-    assertThat(call.args().get().get("confidence")).isEqualTo(0.94);
-
-    // Verify token usage: 0 output tokens
-    assertThat(response.usageMetadata()).isPresent();
-    assertThat(response.usageMetadata().get().promptTokenCount()).hasValue(120);
-    assertThat(response.usageMetadata().get().candidatesTokenCount()).hasValue(0);
-
-    // Verify HTTP request headers and payload
-    assertThat(lastApiKeyHeader.get()).isEqualTo("test-gemini-key");
-    assertThat(lastReceivedRequestBody.get()).contains("\"model\":\"gemini-decision-1\"");
-    assertThat(lastReceivedRequestBody.get()).contains("Custom routing description for planning");
+    assertThat(call.name()).hasValue("search_buses");
   }
 
   @Test
-  void testNoulEvaluation() {
+  void testDirectDecideNoulProbabilityVsConfidence() {
+    // Official spec check: For noul, noul is P(yes), confidence is max(noul, 1 - noul).
+    // When noul = 0.03, probability must be 0.03, NOT 0.97!
+    String mockApiResponse =
+        """
+        {
+          "answers": {
+            "is_defect": {
+              "type": "noul",
+              "noul": 0.03,
+              "confidence": 0.97
+            }
+          }
+        }
+        """;
+    mockResponseBody.set(mockApiResponse);
+
+    DecisionCriterion criterion =
+        DecisionCriterion.builder()
+            .name("is_defect")
+            .type("noul")
+            .description("Is customer reporting a product defect?")
+            .trueDescription("The product itself is broken or faulty.")
+            .falseDescription("Preference, sizing, shipping, or pricing complaint.")
+            .build();
+
+    List<DecisionResult> results =
+        decisionModel.decide(
+            "Customer returned sweater because they preferred green.", List.of(criterion));
+
+    assertThat(results).hasSize(1);
+    DecisionResult dr = results.get(0);
+    assertThat(dr.getCriterion()).isEqualTo("is_defect");
+    assertThat(dr.getType()).isEqualTo("noul");
+    assertThat(dr.getDecision()).isEqualTo("false");
+    // P(yes) must strictly be 0.03, NOT overwritten by confidence 0.97
+    assertThat(dr.getProbability()).isEqualTo(0.03);
+    assertThat(dr.getNoul()).isEqualTo(0.03);
+    assertThat(dr.getConfidence()).isEqualTo(0.97);
+
+    // Verify true_description and false_description were serialized into criteria
+    assertThat(lastReceivedRequestBody.get()).contains("\"true_description\"");
+    assertThat(lastReceivedRequestBody.get()).contains("\"false_description\"");
+  }
+
+  @Test
+  void testDirectDecideScoreWithOrderedJsonArrayCriteria() {
+    // Official spec check: Score criteria MUST be serialized as a JSON array of non-empty strings
+    String mockApiResponse =
+        """
+        {
+          "answers": {
+            "severity": {
+              "type": "score",
+              "score": 1.85,
+              "legend": {
+                "0": "Cosmetic",
+                "1": "Workaround available",
+                "2": "Fully blocked"
+              },
+              "probabilities": {
+                "0": 0.05,
+                "1": 0.10,
+                "2": 0.85
+              },
+              "confidence": 0.85
+            }
+          }
+        }
+        """;
+    mockResponseBody.set(mockApiResponse);
+
+    DecisionCriterion criterion =
+        DecisionCriterion.builder()
+            .name("severity")
+            .type("score")
+            .description("How severe is this issue for the user?")
+            .scoreLevels(List.of("Cosmetic", "Workaround available", "Fully blocked"))
+            .build();
+
+    List<DecisionResult> results =
+        decisionModel.decide("Export fails with no workaround.", List.of(criterion));
+
+    assertThat(results).hasSize(1);
+    DecisionResult dr = results.get(0);
+    assertThat(dr.getCriterion()).isEqualTo("severity");
+    assertThat(dr.getType()).isEqualTo("score");
+    assertThat(dr.getScore()).isEqualTo(1.85);
+    assertThat(dr.getConfidence()).isEqualTo(0.85);
+    assertThat(dr.getProbabilities()).isNotNull();
+    assertThat(dr.getProbabilities().get("2")).isEqualTo(0.85);
+    assertThat(dr.getLegend()).isNotNull();
+    assertThat(dr.getLegend().get("1")).isEqualTo("Workaround available");
+
+    // Critical check: criteria for score MUST be a JSON array, NOT a JSON object
+    assertThat(lastReceivedRequestBody.get())
+        .contains("\"criteria\":[\"Cosmetic\",\"Workaround available\",\"Fully blocked\"]");
+  }
+
+  @Test
+  void testNonRoutingChoiceReturnsTextResponse() {
+    // Agent without tools/subagents acting as a pure classifier
+    String mockApiResponse =
+        """
+        {
+          "answers": {
+            "route": {
+              "type": "choice",
+              "choice": "POSITIVE",
+              "probabilities": {
+                "POSITIVE": 0.94,
+                "NEGATIVE": 0.06
+              },
+              "confidence": 0.94
+            }
+          }
+        }
+        """;
+    mockResponseBody.set(mockApiResponse);
+
+    String classifierInstruction =
+        """
+        Classify sentiment:
+        - POSITIVE: User is happy
+        - NEGATIVE: User is complaining
+        """;
+
+    LlmRequest request =
+        LlmRequest.builder()
+            .contents(
+                List.of(
+                    Content.builder()
+                        .role("user")
+                        .parts(Part.fromText("Great journey and very clean bus!"))
+                        .build()))
+            .appendInstructions(List.of(classifierInstruction))
+            .build();
+
+    TestSubscriber<LlmResponse> subscriber = decisionModel.generateContent(request, false).test();
+    subscriber.awaitDone(5, TimeUnit.SECONDS);
+    subscriber.assertNoErrors();
+    subscriber.assertValueCount(1);
+
+    LlmResponse response = subscriber.values().get(0);
+    assertThat(response.turnComplete()).hasValue(true);
+    // Emits winning choice text directly into content
+    List<Part> parts = response.content().flatMap(Content::parts).orElse(List.of());
+    assertThat(parts).isNotEmpty();
+    assertThat(parts.get(0).text()).hasValue("POSITIVE");
+    assertThat(parts.get(0).functionCall()).isEmpty();
+  }
+
+  @Test
+  void testMultimodalFileDataMappedToUri() {
     String mockApiResponse =
         """
         {
@@ -206,11 +348,6 @@ public class GeminiDecisionTest {
               "noul": 0.88,
               "confidence": 0.88
             }
-          },
-          "usage": {
-            "total_input_tokens": 50,
-            "total_output_tokens": 0,
-            "total_tokens": 50
           }
         }
         """;
@@ -219,51 +356,29 @@ public class GeminiDecisionTest {
     LlmRequest request =
         LlmRequest.builder()
             .contents(
-                List.of(Content.builder().role("user").parts(Part.fromText("Help me")).build()))
+                List.of(
+                    Content.builder()
+                        .role("user")
+                        .parts(
+                            Part.builder()
+                                .fileData(
+                                    FileData.builder()
+                                        .mimeType("image/jpeg")
+                                        .fileUri(
+                                            "https://storage.googleapis.com/test-bucket/bus.jpg")
+                                        .build())
+                                .build())
+                        .build()))
             .build();
 
-    TestSubscriber<LlmResponse> subscriber = decisionModel.generateContent(request, true).test();
+    TestSubscriber<LlmResponse> subscriber = decisionModel.generateContent(request, false).test();
     subscriber.awaitDone(5, TimeUnit.SECONDS);
     subscriber.assertNoErrors();
-    subscriber.assertValueCount(1);
 
-    LlmResponse response = subscriber.values().get(0);
-    String text = response.content().flatMap(Content::parts).get().get(0).text().get();
-    assertThat(text).contains("noul");
-    assertThat(text).contains("0.88");
-  }
-
-  @Test
-  void testDirectDecideImplementation() {
-    String mockApiResponse =
-        """
-        {
-          "answers": {
-            "refund_request": {
-              "type": "choice",
-              "choice": "yes",
-              "probabilities": { "yes": 0.95, "no": 0.05 },
-              "confidence": 0.95
-            }
-          }
-        }
-        """;
-    mockResponseBody.set(mockApiResponse);
-
-    DecisionCriterion criterion = new DecisionCriterion();
-    criterion.setName("refund_request");
-    criterion.setType("choice");
-    criterion.setDescription("Is user asking for a refund?");
-    criterion.setChoices(Map.of("yes", "User wants refund", "no", "Other"));
-
-    List<DecisionResult> results =
-        decisionModel.decide("I want my ticket cancelled and refund", List.of(criterion));
-
-    assertThat(results).hasSize(1);
-    DecisionResult dr = results.get(0);
-    assertThat(dr.getCriterion()).isEqualTo("refund_request");
-    assertThat(dr.getDecision()).isEqualTo("yes");
-    assertThat(dr.getProbability()).isEqualTo(0.95);
+    // Verify URI was correctly mapped into the input media block
+    assertThat(lastReceivedRequestBody.get())
+        .contains("\"uri\":\"https://storage.googleapis.com/test-bucket/bus.jpg\"");
+    assertThat(lastReceivedRequestBody.get()).contains("\"type\":\"image\"");
   }
 
   @Test
