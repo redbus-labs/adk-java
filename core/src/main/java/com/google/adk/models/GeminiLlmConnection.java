@@ -299,12 +299,12 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
   }
 
   /**
-   * Returns whether {@code modelName} names a Gemini 3.x Live model, which sends each input
+   * Returns whether {@code modelName} names a Gemini 3.x or later Live model, which sends each input
    * transcription once, in full.
    */
   static boolean isGemini3xLive(@Nullable String modelName) {
     String modelId = modelId(modelName);
-    return modelId.startsWith("gemini-3.")
+    return com.google.adk.utils.ModelNameUtils.isGemini3OrAbove(modelId)
         && modelId.contains("-live")
         && !isGemini35LiveTranslate(modelName);
   }

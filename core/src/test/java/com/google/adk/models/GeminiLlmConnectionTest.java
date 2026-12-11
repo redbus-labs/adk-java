@@ -1272,6 +1272,7 @@ public final class GeminiLlmConnectionTest {
   @Test
   public void isGemini3xLive_matchesGemini3LiveModelsExceptLiveTranslate() {
     assertThat(GeminiLlmConnection.isGemini3xLive("gemini-3.8-live")).isTrue();
+    assertThat(GeminiLlmConnection.isGemini3xLive("gemini-4.0-live")).isTrue();
     assertThat(
             GeminiLlmConnection.isGemini3xLive(
                 "projects/p/locations/l/publishers/google/models/gemini-3.1-flash-live-preview"))
