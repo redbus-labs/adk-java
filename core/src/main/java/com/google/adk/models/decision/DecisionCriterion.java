@@ -1,50 +1,42 @@
-/*
- * Copyright 2026 Google LLC
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
 package com.google.adk.models.decision;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import java.util.List;
 import java.util.Map;
 
 /**
- * Represents an evaluation criterion or question definition for the Decisions API. Supports
- * "choice" (categorical), "noul" (binary yes/no), and "score" (ordered rubric levels).
+ * Represents a single decision criterion (question) evaluated by a decision model. Supports the
+ * three official question types of the Google Gemini Decisions API:
+ *
+ * <ul>
+ *   <li><b>choice:</b> Pick one option from a fixed list (2 to 255 options).
+ *   <li><b>noul:</b> Binary yes/no statement check with calibrated probability.
+ *   <li><b>score:</b> Rate input across ordered rubric levels (2 to 255 levels).
+ * </ul>
  */
+@JsonInclude(JsonInclude.Include.NON_NULL)
 public class DecisionCriterion {
   private String name;
-  private String description;
-  private String type; // "choice", "noul" (or "boolean"), "score" (or "level")
+  private String instructions;
+  private String type; // "choice", "noul", "score"
   private Double weight;
-  private Double threshold;
 
-  // For "choice" questions: option key -> description (2 to 255 options)
+  // For 'choice' questions: map of option_id -> description (2 to 255 options)
   private Map<String, String> choices;
 
-  // For "score" questions: ordered level descriptions from lowest to highest (2 to 255 levels)
+  // For 'score' questions: ordered list of level descriptions from lowest to highest
+  @JsonProperty("score_levels")
   private List<String> scoreLevels;
 
-  // For "noul" questions: optional definitions of what true and false mean
+  // For 'noul' questions: optional definitions of what true and false mean
+  @JsonProperty("true_description")
   private String trueDescription;
+
+  @JsonProperty("false_description")
   private String falseDescription;
 
   public DecisionCriterion() {}
-
-  public static Builder builder() {
-    return new Builder();
-  }
 
   public String getName() {
     return name;
@@ -54,12 +46,22 @@ public class DecisionCriterion {
     this.name = name;
   }
 
-  public String getDescription() {
-    return description;
+  public String getInstructions() {
+    return instructions;
   }
 
+  public void setInstructions(String instructions) {
+    this.instructions = instructions;
+  }
+
+  /** Alias for instructions to maintain backward compatibility. */
+  public String getDescription() {
+    return instructions;
+  }
+
+  /** Alias for instructions to maintain backward compatibility. */
   public void setDescription(String description) {
-    this.description = description;
+    this.instructions = description;
   }
 
   public String getType() {
@@ -76,14 +78,6 @@ public class DecisionCriterion {
 
   public void setWeight(Double weight) {
     this.weight = weight;
-  }
-
-  public Double getThreshold() {
-    return threshold;
-  }
-
-  public void setThreshold(Double threshold) {
-    this.threshold = threshold;
   }
 
   public Map<String, String> getChoices() {
@@ -118,11 +112,20 @@ public class DecisionCriterion {
     this.falseDescription = falseDescription;
   }
 
+  public static Builder builder() {
+    return new Builder();
+  }
+
   public static class Builder {
     private final DecisionCriterion criterion = new DecisionCriterion();
 
     public Builder name(String name) {
       criterion.setName(name);
+      return this;
+    }
+
+    public Builder instructions(String instructions) {
+      criterion.setInstructions(instructions);
       return this;
     }
 
@@ -138,11 +141,6 @@ public class DecisionCriterion {
 
     public Builder weight(Double weight) {
       criterion.setWeight(weight);
-      return this;
-    }
-
-    public Builder threshold(Double threshold) {
-      criterion.setThreshold(threshold);
       return this;
     }
 

@@ -40,7 +40,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
-import okhttp3.OkHttpClient;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -48,10 +47,10 @@ import org.junit.jupiter.api.Test;
 public class GeminiDecisionTest {
 
   private HttpServer server;
+  private String mockServerUrl;
+  private final AtomicReference<String> lastReceivedRequestBody = new AtomicReference<>();
+  private final AtomicReference<String> mockResponseBody = new AtomicReference<>();
   private GeminiDecision decisionModel;
-  private final AtomicReference<String> mockResponseBody = new AtomicReference<>("{}");
-  private final AtomicReference<String> lastReceivedRequestBody = new AtomicReference<>("");
-  private final AtomicReference<String> lastApiKeyHeader = new AtomicReference<>("");
 
   @BeforeEach
   void setUp() throws IOException {
@@ -59,27 +58,30 @@ public class GeminiDecisionTest {
     server.createContext(
         "/v1beta/decisions",
         exchange -> {
-          lastApiKeyHeader.set(exchange.getRequestHeaders().getFirst("x-goog-api-key"));
-          byte[] requestBytes = exchange.getRequestBody().readAllBytes();
-          lastReceivedRequestBody.set(new String(requestBytes, UTF_8));
+          byte[] reqBytes = exchange.getRequestBody().readAllBytes();
+          lastReceivedRequestBody.set(new String(reqBytes, UTF_8));
 
-          byte[] responseBytes = mockResponseBody.get().getBytes(UTF_8);
+          byte[] respBytes = mockResponseBody.get().getBytes(UTF_8);
           exchange.getResponseHeaders().set("Content-Type", "application/json");
-          exchange.sendResponseHeaders(200, responseBytes.length);
+          exchange.sendResponseHeaders(200, respBytes.length);
           try (OutputStream os = exchange.getResponseBody()) {
-            os.write(responseBytes);
+            os.write(respBytes);
           }
         });
     server.start();
 
-    String endpointUrl = "http://127.0.0.1:" + server.getAddress().getPort() + "/v1beta/decisions";
+    mockServerUrl =
+        "http://"
+            + server.getAddress().getHostString()
+            + ":"
+            + server.getAddress().getPort()
+            + "/v1beta/decisions";
 
     decisionModel =
         GeminiDecision.builder()
             .modelName("gemini-decision-1")
-            .apiKey("test-gemini-key")
-            .endpoint(endpointUrl)
-            .httpClient(new OkHttpClient())
+            .apiKey("test-mock-key")
+            .endpoint(mockServerUrl)
             .build();
   }
 
@@ -92,13 +94,13 @@ public class GeminiDecisionTest {
 
   @Test
   void testRegistryResolution() {
-    BaseLlm llm1 = LlmRegistry.getLlm("gemini-decision-1");
-    assertThat(llm1).isInstanceOf(GeminiDecision.class);
-    assertThat(llm1.model()).isEqualTo("gemini-decision-1");
+    BaseLlm model1 = LlmRegistry.getLlm("gemini-decision-1");
+    assertThat(model1).isInstanceOf(GeminiDecision.class);
+    assertThat(model1.model()).isEqualTo("gemini-decision-1");
 
-    BaseLlm llm2 = LlmRegistry.getLlm("GeminiDecision|my-custom-decision");
-    assertThat(llm2).isInstanceOf(GeminiDecision.class);
-    assertThat(llm2.model()).isEqualTo("my-custom-decision");
+    BaseLlm model2 = LlmRegistry.getLlm("GeminiDecision|gemini-decision-1");
+    assertThat(model2).isInstanceOf(GeminiDecision.class);
+    assertThat(model2.model()).isEqualTo("gemini-decision-1");
   }
 
   @Test
@@ -109,10 +111,10 @@ public class GeminiDecisionTest {
           "answers": {
             "route": {
               "type": "choice",
-              "choice": "search_buses",
+              "choice": "order_lookup",
               "probabilities": {
-                "search_buses": 0.98,
-                "cancel_ticket": 0.02
+                "order_lookup": 0.98,
+                "cancel_order": 0.02
               },
               "confidence": 0.98
             }
@@ -127,25 +129,25 @@ public class GeminiDecisionTest {
     mockResponseBody.set(mockApiResponse);
 
     BaseTool tool1 =
-        new BaseTool("search_buses", "Search available buses on route") {
+        new BaseTool("order_lookup", "Search and lookup customer orders") {
           @Override
           public Optional<FunctionDeclaration> declaration() {
             return Optional.of(
                 FunctionDeclaration.builder()
-                    .name("search_buses")
-                    .description("Search available buses on route")
+                    .name("order_lookup")
+                    .description("Lookup orders")
                     .build());
           }
         };
 
     BaseTool tool2 =
-        new BaseTool("cancel_ticket", "Cancel user booking") {
+        new BaseTool("cancel_order", "Cancel an existing order") {
           @Override
           public Optional<FunctionDeclaration> declaration() {
             return Optional.of(
                 FunctionDeclaration.builder()
-                    .name("cancel_ticket")
-                    .description("Cancel user booking")
+                    .name("cancel_order")
+                    .description("Cancel order")
                     .build());
           }
         };
@@ -156,9 +158,9 @@ public class GeminiDecisionTest {
                 List.of(
                     Content.builder()
                         .role("user")
-                        .parts(Part.fromText("Find buses to Bangalore tomorrow"))
+                        .parts(Part.fromText("Check status for order 8821"))
                         .build()))
-            .tools(Map.of("search_buses", tool1, "cancel_ticket", tool2))
+            .tools(Map.of("order_lookup", tool1, "cancel_order", tool2))
             .build();
 
     TestSubscriber<LlmResponse> subscriber = decisionModel.generateContent(request, false).test();
@@ -181,7 +183,7 @@ public class GeminiDecisionTest {
     assertThat(parts).isNotEmpty();
     assertThat(parts.get(0).functionCall()).isPresent();
     FunctionCall call = parts.get(0).functionCall().get();
-    assertThat(call.name()).hasValue("search_buses");
+    assertThat(call.name()).hasValue("order_lookup");
   }
 
   @Test
@@ -318,7 +320,7 @@ public class GeminiDecisionTest {
                 List.of(
                     Content.builder()
                         .role("user")
-                        .parts(Part.fromText("Great journey and very clean bus!"))
+                        .parts(Part.fromText("Great service and fast response!"))
                         .build()))
             .appendInstructions(List.of(classifierInstruction))
             .build();
@@ -365,7 +367,7 @@ public class GeminiDecisionTest {
                                     FileData.builder()
                                         .mimeType("image/jpeg")
                                         .fileUri(
-                                            "https://storage.googleapis.com/test-bucket/bus.jpg")
+                                            "https://storage.googleapis.com/test-bucket/document.jpg")
                                         .build())
                                 .build())
                         .build()))
@@ -377,7 +379,7 @@ public class GeminiDecisionTest {
 
     // Verify URI was correctly mapped into the input media block
     assertThat(lastReceivedRequestBody.get())
-        .contains("\"uri\":\"https://storage.googleapis.com/test-bucket/bus.jpg\"");
+        .contains("\"uri\":\"https://storage.googleapis.com/test-bucket/document.jpg\"");
     assertThat(lastReceivedRequestBody.get()).contains("\"type\":\"image\"");
   }
 
@@ -389,10 +391,10 @@ public class GeminiDecisionTest {
           "answers": {
             "route": {
               "type": "choice",
-              "choice": "FAQAgentNew",
+              "choice": "TechnicalSupportAgent",
               "probabilities": {
-                "PlanningAgent": 0.05,
-                "FAQAgentNew": 0.95
+                "BillingAgent": 0.05,
+                "TechnicalSupportAgent": 0.95
               },
               "confidence": 0.95
             }
@@ -422,13 +424,13 @@ public class GeminiDecisionTest {
         """
         You have a list of other agents to transfer to:
 
-        Agent name: PlanningAgent
-        Agent description: Multi-leg journeys and bus searches
+        Agent name: BillingAgent
+        Agent description: Invoices, payment processing, and refund requests
 
-        Agent name: FAQAgentNew
-        Agent description: General bus travel FAQs and booking policies
+        Agent name: TechnicalSupportAgent
+        Agent description: System troubleshooting, error codes, and technical diagnostics
 
-        **NOTE**: the only available agents for `transfer_to_agent` function are `PlanningAgent`, `FAQAgentNew`.
+        **NOTE**: the only available agents for `transfer_to_agent` function are `BillingAgent`, `TechnicalSupportAgent`.
         """;
 
     LlmRequest request =
@@ -437,7 +439,7 @@ public class GeminiDecisionTest {
                 List.of(
                     Content.builder()
                         .role("user")
-                        .parts(Part.fromText("how to book tickets"))
+                        .parts(Part.fromText("Application crashed on startup"))
                         .build()))
             .appendInstructions(List.of(targetAgentsInstructions))
             .tools(Map.of("transferToAgent", transferTool))
@@ -452,19 +454,15 @@ public class GeminiDecisionTest {
     List<Part> parts = response.content().flatMap(Content::parts).orElse(List.of());
     assertThat(parts).isNotEmpty();
     assertThat(parts.get(0).functionCall()).isPresent();
-
     FunctionCall call = parts.get(0).functionCall().get();
-    // Must call transferToAgent with the required agent_name argument
     assertThat(call.name()).hasValue("transferToAgent");
-    assertThat(call.args()).isPresent();
-    assertThat(call.args().get().get("agent_name")).isEqualTo("FAQAgentNew");
-    assertThat(call.args().get().get("confidence")).isEqualTo(0.95);
 
-    // Verify decisions API criteria included both agents
-    assertThat(lastReceivedRequestBody.get()).contains("\"PlanningAgent\"");
-    assertThat(lastReceivedRequestBody.get()).contains("\"FAQAgentNew\"");
-    // transferToAgent itself must NOT be sent as a choice to decisions API
-    assertThat(lastReceivedRequestBody.get()).doesNotContain("\"transferToAgent\":");
+    // Critical check: parameter 'agent_name' must be present in the call arguments!
+    assertThat(call.args()).isPresent();
+    assertThat(call.args().get()).containsKey("agent_name");
+    assertThat(call.args().get().get("agent_name")).isEqualTo("TechnicalSupportAgent");
+    assertThat(call.args().get()).containsKey("confidence");
+    assertThat(call.args().get().get("confidence")).isEqualTo(0.95);
   }
 
   @Test

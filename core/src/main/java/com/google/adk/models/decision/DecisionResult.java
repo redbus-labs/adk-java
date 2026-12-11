@@ -1,35 +1,22 @@
-/*
- * Copyright 2026 Google LLC
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
 package com.google.adk.models.decision;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import java.util.Map;
 
-/** Represents the typed answer and calibrated metrics returned for an evaluation question. */
+/**
+ * Represents the typed answer returned by a decision model. Captures the top decision, calibrated
+ * probabilities, and confidence score per the Google Gemini Decisions API specification.
+ */
+@JsonInclude(JsonInclude.Include.NON_NULL)
 public class DecisionResult {
   private String criterion;
   private String type; // "choice", "noul", "score"
   private String decision;
-  private double probability;
-  private Double noul; // For "noul" questions: calibrated P(yes) between 0.01 and 0.99
-  private Double confidence; // Estimated probability (0 to 1) that the top answer is right
-  private Double score; // For "score" questions: probability-weighted average level index
-  private Map<String, Double>
-      probabilities; // Map of calibrated probabilities across all options/levels
-  private Map<String, String> legend; // For "score" questions: index -> level description
+  private Double noul; // For 'noul': calibrated P(yes) between 0.01 and 0.99
+  private Double confidence; // Estimated probability (0 to 1) that top answer is right
+  private Double score; // For 'score': probability-weighted average level
+  private Map<String, Double> probabilities; // Probability distribution across all options/levels
+  private Map<String, String> legend; // For 'score': index string -> level description
 
   public DecisionResult() {}
 
@@ -55,14 +42,6 @@ public class DecisionResult {
 
   public void setDecision(String decision) {
     this.decision = decision;
-  }
-
-  public double getProbability() {
-    return probability;
-  }
-
-  public void setProbability(double probability) {
-    this.probability = probability;
   }
 
   public Double getNoul() {
@@ -103,5 +82,26 @@ public class DecisionResult {
 
   public void setLegend(Map<String, String> legend) {
     this.legend = legend;
+  }
+
+  /**
+   * Probability of the primary outcome. For binary questions, returns {@code noul} (P(yes)). For
+   * choice questions, returns the winning option's probability.
+   */
+  public double getProbability() {
+    if (noul != null) {
+      return noul;
+    }
+    if (confidence != null) {
+      return confidence;
+    }
+    return 0.0;
+  }
+
+  public void setProbability(double probability) {
+    if ("noul".equalsIgnoreCase(type) || (type == null && noul == null && confidence == null)) {
+      this.noul = probability;
+    }
+    this.confidence = probability;
   }
 }
