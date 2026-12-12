@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
 import com.google.adk.redis.RedisConnection;
+import com.google.adk.utils.DbCrypto;
 import com.google.adk.utils.PostgresDBHelper;
 import com.google.adk.utils.PropertiesHelper;
 import com.google.common.collect.ImmutableList;
@@ -352,13 +353,16 @@ public class PostgresSessionService implements BaseSessionService, AutoCloseable
       redisSessionStr = redisConnection.get(sessionId);
     }
     if (redisSessionStr != null && !redisSessionStr.isEmpty()) {
+      DbCrypto crypto = DbCrypto.getInstance();
       JSONObject redisSessionJson = new JSONObject(redisSessionStr);
       String id = redisSessionJson.getString("id");
       String appName = redisSessionJson.getString("appName");
       String userId = redisSessionJson.getString("userId");
-      String stateDataJson = redisSessionJson.getJSONObject("state").toString();
+      String stateDataJson =
+          crypto.decryptJsonb(redisSessionJson.getJSONObject("state").toString());
       Instant lastUpdateTime = Instant.ofEpochSecond(redisSessionJson.getLong("lastUpdateTime"));
-      JSONObject eventJson = new JSONObject(redisSessionJson.getString("event_data"));
+      JSONObject eventJson =
+          new JSONObject(crypto.decryptJsonb(redisSessionJson.getString("event_data")));
       JSONArray eventArr = new JSONArray(eventJson.getString("events"));
 
       storedSessionJson = new JSONObject();
