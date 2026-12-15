@@ -268,13 +268,19 @@ public final class IsolationScopeTest {
   @Test
   public void answer_replacedByAPluginWithAnAnswerToAnotherInvocation_isRejected() {
     AtomicInteger runs = new AtomicInteger();
-    // Each run waits on a call of its own, so two turns leave two invocations waiting.
+    // Each unscoped run waits on its own call, so two turns leave two invocations waiting.
     Node caller =
-        runningInScope(
+        dispatcher(
             "caller",
-            dispatcher(
-                "child", (ctx, input) -> Flowable.just(interrupt("ask-" + runs.incrementAndGet()))),
-            TASK_SCOPE);
+            (ctx, input) ->
+                ctx.runNode(
+                        dispatcher(
+                            "child",
+                            (childCtx, childInput) ->
+                                Flowable.just(interrupt("ask-" + runs.incrementAndGet()))),
+                        null,
+                        RunNodeConfig.builder().build())
+                    .toFlowable());
     WorkflowSession session =
         new WorkflowSession(
             workflow(new Edge(START, caller)),
@@ -415,11 +421,16 @@ public final class IsolationScopeTest {
 
   @Test
   public void unscopedAgent_doesNotSeeScopedEvents() {
-    Node caller = runningInScope("caller", emitting("child", modelText("task reply")), TASK_SCOPE);
     TestLlm model = TestLlm.create("done");
-    Node after = agent(model);
+    Node caller =
+        dispatcher(
+            "caller",
+            (ctx, input) ->
+                ctx.runNode(emitting("child", modelText("task reply")), null, TASK_SCOPE)
+                    .ignoreElement()
+                    .andThen(ctx.runNode(agent(model), input).toFlowable()));
 
-    new WorkflowSession(workflow(new Edge(START, caller), new Edge(caller, after))).advance(go());
+    new WorkflowSession(workflow(new Edge(START, caller))).advance(go());
 
     assertThat(model.getLastRequest().contents()).containsExactly(go());
   }
@@ -523,6 +534,7 @@ public final class IsolationScopeTest {
         LlmAgent.builder()
             .name("agent")
             .model(model)
+            .mode(AgentMode.CHAT)
             .includeContents(LlmAgent.IncludeContents.NONE)
             .build();
     Node caller = runningInScope("caller", agent, TASK_SCOPE);
@@ -539,6 +551,7 @@ public final class IsolationScopeTest {
         LlmAgent.builder()
             .name("agent")
             .model(model)
+            .mode(AgentMode.CHAT)
             .includeContents(LlmAgent.IncludeContents.NONE)
             .build();
 
@@ -558,6 +571,7 @@ public final class IsolationScopeTest {
         LlmAgent.builder()
             .name("agent")
             .model(model)
+            .mode(AgentMode.CHAT)
             .includeContents(LlmAgent.IncludeContents.NONE)
             .tools(new EchoTool())
             .build();
@@ -604,8 +618,9 @@ public final class IsolationScopeTest {
     return new TestNode(name, (ctx, input) -> Flowable.just(newEvent().content(content).build()));
   }
 
+  /** Returns a chat agent, which reads its scope's history rather than a node input. */
   private static LlmAgent agent(TestLlm model) {
-    return LlmAgent.builder().name("agent").model(model).build();
+    return LlmAgent.builder().name("agent").model(model).mode(AgentMode.CHAT).build();
   }
 
   private static Content userTurn(Part... parts) {

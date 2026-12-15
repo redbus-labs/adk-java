@@ -20,9 +20,10 @@
     <parent>
         <groupId>com.google.adk</groupId>
         <artifactId>google-adk-parent</artifactId>
-        <version>1.16.2-SNAPSHOT</version><!-- {x-version-update:google-adk:current} -->
+        <version>2.0.1-SNAPSHOT</version><!-- {x-version-update:google-adk:current} -->
         <relativePath>../../pom.xml</relativePath>
     </parent>
+    <!-- Author: Sandeep Belgavi, Date: 2026-12-15 -->
 
     <artifactId>google-adk-sarvam-ai</artifactId>
     <name>Agent Development Kit - Sarvam AI</name>

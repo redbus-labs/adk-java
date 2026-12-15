@@ -48,7 +48,6 @@ import com.google.adk.agents.Callbacks.OnToolErrorCallback;
 import com.google.adk.agents.Callbacks.OnToolErrorCallbackBase;
 import com.google.adk.agents.Callbacks.OnToolErrorCallbackSync;
 import com.google.adk.agents.ConfigAgentUtils.ConfigurationException;
-import com.google.adk.annotations.Experimental;
 import com.google.adk.apps.App;
 import com.google.adk.codeexecutors.BaseCodeExecutor;
 import com.google.adk.events.Event;
@@ -629,14 +628,15 @@ public class LlmAgent extends BaseAgent {
     }
 
     /**
-     * Sets how this agent converses when it runs as a workflow node. An agent without a mode runs
-     * as {@link AgentMode#CHAT} when another agent in its tree sets a mode or its tree's root is
-     * the app's root node, and otherwise as it does outside a workflow. A {@link AgentMode#TASK} or
-     * {@link AgentMode#SINGLE_TURN} agent runs as a child node, so building its parent throws
-     * {@link IllegalArgumentException} if its name contains '.'.
+     * Sets how this agent converses when it runs as a workflow node. As in ADK Kotlin, a mode
+     * anywhere in an agent tree needs the tree's root {@link LlmAgent} passed as the app's root
+     * node or run in a workflow, or building the runner throws {@link IllegalArgumentException};
+     * without a mode, an agent runs as {@link AgentMode#CHAT} when it has a parent or sub-agents or
+     * is the app's root node, and otherwise as {@link AgentMode#SINGLE_TURN}. A {@link
+     * AgentMode#TASK} or {@link AgentMode#SINGLE_TURN} agent runs as a child node, so building its
+     * parent throws if its name contains '.'.
      */
     @CanIgnoreReturnValue
-    @Experimental
     public Builder mode(AgentMode mode) {
       this.mode = mode;
       return this;
@@ -664,7 +664,6 @@ public class LlmAgent extends BaseAgent {
      * or as a child of a {@link SequentialAgent}, {@link ParallelAgent}, or {@link LoopAgent}.
      */
     @CanIgnoreReturnValue
-    @Experimental
     public Builder nodeConfig(NodeConfig nodeConfig) {
       this.nodeConfig = checkNotNull(nodeConfig);
       return this;
@@ -1055,10 +1054,9 @@ public class LlmAgent extends BaseAgent {
    * StateSchemaException} if the node's state schema rejects its {@link #outputKey()} write; and a
    * {@link AgentMode#CHAT} agent runs the tasks it delegates and stays open ({@link
    * #waitForOutput}). The flow of a chat or task agent stops at a handoff, and the workflow runs
-   * the target as a node, or fails the run if the handoff is invalid. Any other agent runs as
-   * {@link BaseAgent#runNode} runs it.
+   * the target as a node, or fails the run if the handoff is invalid. An agent without a mode runs
+   * in its default mode ({@link Builder#mode}).
    */
-  @Experimental
   @Override
   public Flowable<Event> runNode(Context context, @Nullable Object nodeInput) {
     if (hasMode(AgentMode.TASK)) {
@@ -1077,9 +1075,6 @@ public class LlmAgent extends BaseAgent {
       // Its flow stops at a handoff, and the workflow runs the target as its own node.
       return runAsNode(
           context, context.invocationContext().toBuilder().agentMode(this, AgentMode.CHAT).build());
-    }
-    if (!hasMode(AgentMode.SINGLE_TURN)) {
-      return super.runNode(context, nodeInput);
     }
     InvocationContext invocationContext = context.invocationContext();
     InvocationContext singleTurnContext =
@@ -1167,11 +1162,14 @@ public class LlmAgent extends BaseAgent {
       }
       DelegationRun run = new DelegationRun(context, agentContext, tools, finishTool);
       // A rerun for a task's reply runs the flow, whose step pauses on the agent's own open call.
-      return answers.concatWith(
-          Flowable.defer(() ->
-              unansweredDeferredTransfer(context, tools, ownScopeOnly)
-                  .map(transfer -> handOffAfterDelegations(run, transfer))
-                  .orElseGet(() -> delegationRounds(run))));
+      return answers
+          // The handoff check and the next round read the answers from the session.
+          .compose(completeAfterPersisted(agentContext))
+          .concatWith(
+              Flowable.defer(() ->
+                  unansweredDeferredTransfer(context, tools, ownScopeOnly)
+                      .map(transfer -> handOffAfterDelegations(run, transfer))
+                      .orElseGet(() -> delegationRounds(run))));
     });
   }
 
@@ -1288,6 +1286,8 @@ public class LlmAgent extends BaseAgent {
             // Rejected first, so a task that waits leaves no other call open.
             return rejectCalls(context, round.rejectedCalls)
                 .concatWith(answerDelegations(context, round.delegations))
+                // The next round builds its request from the session, so answers must be saved.
+                .compose(completeAfterPersisted(run.agentContext()))
                 .concatWith(
                     Flowable.defer(() -> {
                       // A long-running call beside the handoff holds it, as it holds the round.
@@ -1833,9 +1833,8 @@ public class LlmAgent extends BaseAgent {
    * Returns {@code true} for a {@link AgentMode#CHAT} or {@link AgentMode#TASK} agent, whose node
    * stays open across turns until it produces an output. After it finishes a turn, a resume runs it
    * again only for an answer to its calls or a user reply meant for it or one of its tasks. An
-   * agent without a mode is a chat agent when another agent in its tree sets a mode.
+   * agent without a mode is a chat agent when it has a parent or sub-agents.
    */
-  @Experimental
   @Override
   public boolean waitForOutput() {
     AgentMode nodeMode = defaultMode();
@@ -2092,13 +2091,11 @@ public class LlmAgent extends BaseAgent {
    *
    * <p>This method is only for use by Agent Development Kit.
    */
-  @Experimental
   public boolean includeContentsExplicit() {
     return includeContentsExplicit;
   }
 
   /** Returns how this agent converses when it runs as a workflow node, or empty without a mode. */
-  @Experimental
   public Optional<AgentMode> mode() {
     return mode;
   }
@@ -2108,50 +2105,78 @@ public class LlmAgent extends BaseAgent {
    *
    * <p>This method is only for use by Agent Development Kit.
    */
-  @Experimental
   public boolean hasMode(AgentMode expected) {
     return mode.equals(Optional.of(expected));
   }
 
   /**
    * Returns whether this agent runs as a {@link AgentMode#CHAT} workflow node, either set or
-   * because another agent in its tree sets a mode.
+   * because, without a mode, it has a parent or sub-agents.
    *
    * <p>This method is only for use by Agent Development Kit.
    */
-  @Experimental
   public boolean isChatNode() {
     return defaultMode() == AgentMode.CHAT;
   }
 
   /**
-   * Returns this agent's mode, or else {@link AgentMode#CHAT} when another agent in its tree sets a
-   * mode, or else null, so the agent runs as it does outside a workflow.
+   * Returns this agent's mode, or else {@link AgentMode#CHAT} with a parent or sub-agents and
+   * {@link AgentMode#SINGLE_TURN} otherwise.
    */
-  private @Nullable AgentMode defaultMode() {
-    if (mode.isPresent()) {
-      return mode.get();
+  private AgentMode defaultMode() {
+    // Reads mode() and subAgents(), so a mock agent, whose fields are null, is safe.
+    Optional<AgentMode> ownMode = mode();
+    if (ownMode != null && ownMode.isPresent()) {
+      return ownMode.get();
     }
-    return setsMode(rootAgent()) ? AgentMode.CHAT : null;
+    List<? extends BaseAgent> children = subAgents();
+    return parentAgent() != null || (children != null && !children.isEmpty())
+        ? AgentMode.CHAT
+        : AgentMode.SINGLE_TURN;
   }
 
-  /** Returns the mode this agent runs in as a node in {@code context}, as {@link #runNode} says. */
-  private @Nullable AgentMode nodeMode(InvocationContext context) {
-    AgentMode defaultMode = defaultMode();
-    return defaultMode == null && runsTreeAsNodes(this, context) ? AgentMode.CHAT : defaultMode;
+  /**
+   * Returns the mode this agent runs in as a workflow node in {@code context}: its own, {@link
+   * AgentMode#CHAT} as the app's root node, or else its default ({@link Builder#mode}).
+   */
+  AgentMode nodeMode(@Nullable InvocationContext context) {
+    Optional<AgentMode> ownMode = mode();
+    if ((ownMode == null || ownMode.isEmpty())
+        && context != null
+        && context.rootAgentNode().filter(this::equals).isPresent()) {
+      return AgentMode.CHAT;
+    }
+    return defaultMode();
   }
 
   /**
    * Returns whether the agents in {@code agent}'s tree run as workflow nodes in {@code context}:
-   * one in the tree sets a mode, or the tree's root is the app's root node.
+   * one in the tree sets a mode, {@code agent} or an agent above it is a chat agent, or the tree's
+   * root is the app's root node.
    *
    * <p>This method is only for use by Agent Development Kit.
    */
-  @Experimental
   public static boolean runsTreeAsNodes(BaseAgent agent, @Nullable InvocationContext context) {
     BaseAgent root = agent.rootAgent();
     return setsMode(root)
+        || runsUnderAChatAgent(agent)
         || (context != null && context.rootAgentNode().filter(root::equals).isPresent());
+  }
+
+  /**
+   * Returns whether {@code agent} or an agent above it is a chat agent, whose targets run as nodes.
+   */
+  private static boolean runsUnderAChatAgent(BaseAgent agent) {
+    for (BaseAgent current = agent; current != null; current = current.parentAgent()) {
+      if (isChatAgent(current)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean isChatAgent(BaseAgent agent) {
+    return agent instanceof LlmAgent llmAgent && llmAgent.defaultMode() == AgentMode.CHAT;
   }
 
   /**
@@ -2161,7 +2186,6 @@ public class LlmAgent extends BaseAgent {
    *
    * <p>This method is only for use by Agent Development Kit.
    */
-  @Experimental
   public static boolean runsAsTask(BaseAgent agent, InvocationContext context) {
     return context.agentMode(agent).filter(AgentMode.TASK::equals).isPresent();
   }
@@ -2171,7 +2195,6 @@ public class LlmAgent extends BaseAgent {
    *
    * <p>This method is only for use by Agent Development Kit.
    */
-  @Experimental
   public static boolean isFinishTaskTool(Object tool) {
     return tool instanceof FinishTaskTool;
   }
@@ -2182,7 +2205,6 @@ public class LlmAgent extends BaseAgent {
    *
    * <p>This method is only for use by Agent Development Kit.
    */
-  @Experimental
   public static boolean runsAsTool(BaseAgent agent) {
     return agent instanceof LlmAgent llmAgent
         && (llmAgent.hasMode(AgentMode.SINGLE_TURN) || llmAgent.hasMode(AgentMode.TASK));
@@ -2194,7 +2216,6 @@ public class LlmAgent extends BaseAgent {
    *
    * <p>This method is only for use by Agent Development Kit.
    */
-  @Experimental
   public static boolean finishesTask(Event event) {
     return FinishTaskTool.isSuccessResponse(event) && authoredByTaskRun(event);
   }
@@ -2205,7 +2226,6 @@ public class LlmAgent extends BaseAgent {
    *
    * <p>This method is only for use by Agent Development Kit.
    */
-  @Experimental
   public static boolean endsTaskWithError(Event event) {
     if (event.errorCode().isEmpty() || event.finishReason().isPresent()) {
       return false;
@@ -2255,7 +2275,6 @@ public class LlmAgent extends BaseAgent {
    *
    * <p>This method is only for use by Agent Development Kit.
    */
-  @Experimental
   public static boolean delegatesTask(BaseTool tool) {
     return tool instanceof TaskAgentTool;
   }
@@ -2300,7 +2319,6 @@ public class LlmAgent extends BaseAgent {
    *
    * <p>This method is only for use by Agent Development Kit.
    */
-  @Experimental
   public ImmutableList<BaseAgent> transferTargets() {
     return transferTargets(/* inWorkflow= */ true);
   }
@@ -2311,7 +2329,6 @@ public class LlmAgent extends BaseAgent {
    *
    * <p>This method is only for use by Agent Development Kit.
    */
-  @Experimental
   public ImmutableList<BaseAgent> transferTargets(InvocationContext context) {
     return transferTargets(/* inWorkflow= */ context.nodePath().isPresent());
   }
@@ -2438,7 +2455,6 @@ public class LlmAgent extends BaseAgent {
    * Returns {@code true}, so that a workflow resuming this agent as a node runs it again and its
    * model sees the answers to its long-running calls.
    */
-  @Experimental
   @Override
   public boolean rerunOnResume() {
     return true;

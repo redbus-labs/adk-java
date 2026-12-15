@@ -24,7 +24,6 @@ import static java.lang.String.format;
 
 import com.google.adk.agents.Callbacks.AfterAgentCallback;
 import com.google.adk.agents.Callbacks.BeforeAgentCallback;
-import com.google.adk.annotations.Experimental;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
 import com.google.adk.flows.llmflows.PersistBarrier;
@@ -35,6 +34,7 @@ import com.google.adk.telemetry.Tracing;
 import com.google.adk.utils.AgentEnums.AgentOrigin;
 import com.google.adk.workflow.BaseNode;
 import com.google.adk.workflow.NodeExecutionState;
+import com.google.adk.workflow.NodeRunner;
 import com.google.common.collect.ImmutableList;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.errorprone.annotations.DoNotCall;
@@ -304,8 +304,9 @@ public abstract class BaseAgent extends BaseNode {
     return parentContext
         .nodeContext()
         .map(nodeContext -> nodeContext.requireNodeState().node())
-        .filter(
-            node -> node instanceof LlmAgent llmAgent && llmAgent.hasMode(AgentMode.SINGLE_TURN))
+        .filter(node ->
+            node instanceof LlmAgent llmAgent
+                && llmAgent.nodeMode(parentContext) == AgentMode.SINGLE_TURN)
         .isPresent();
   }
 
@@ -366,7 +367,12 @@ public abstract class BaseAgent extends BaseNode {
                       })
                       .switchIfEmpty(mainAndAfterEvents))
               .doOnNext(agentInvocation::addEvent)
-              .doOnError(agentInvocation::setError)
+              // A node waiting on the user pauses the agent rather than failing it.
+              .doOnError(error -> {
+                if (!NodeRunner.isWaitSignal(error)) {
+                  agentInvocation.setError(error);
+                }
+              })
               .compose(Tracing.withContext(otelContext));
         },
         AgentInvocation::close);
@@ -514,11 +520,12 @@ public abstract class BaseAgent extends BaseNode {
   }
 
   /**
-   * Delays a sub-agent's completion until the {@code Runner} has saved its last non-partial event
-   * that has an id; partial events are not appended to the session, and {@link PersistBarrier}
-   * tracks events by id. The {@code Runner} saves events in order, so once that event is saved the
-   * earlier ones are too, and the next sub-agent sees their state. That event must reach the {@code
-   * Runner} as it is emitted, or the returned stream never completes.
+   * Delays stream completion until the {@code Runner} has saved the stream's last non-partial event
+   * with an id; partial events are not appended to the session, and {@link PersistBarrier} tracks
+   * events by id. Because the {@code Runner} saves events in order, once that event is saved, the
+   * earlier ones are saved too, so what runs next (such as the next sub-agent) sees their state.
+   * That event must reach the {@code Runner} as it is emitted, or the returned stream never
+   * completes.
    */
   static FlowableTransformer<Event, Event> completeAfterPersisted(InvocationContext context) {
     return events ->
@@ -556,7 +563,6 @@ public abstract class BaseAgent extends BaseNode {
    *
    * @throws IllegalStateException if {@code context} is not the context of a workflow node.
    */
-  @Experimental
   @Override
   public Flowable<Event> runNode(
       com.google.adk.agents.Context context, @Nullable Object nodeInput) {

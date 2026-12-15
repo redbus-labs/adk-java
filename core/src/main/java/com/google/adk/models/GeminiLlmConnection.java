@@ -23,7 +23,6 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
 import com.google.genai.types.Blob;
 import com.google.genai.types.Content;
-import com.google.genai.types.FileData;
 import com.google.genai.types.FinishReason;
 import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.GroundingChunk;
@@ -79,6 +78,7 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
   private final PendingTranscriptions pendingTranscriptions;
   // Gemini 3.x Live models expect audio and video in dedicated fields, as in ADK Python.
   private final boolean sendsAudioAndVideoSeparately;
+  private final boolean vertexAi;
 
   /**
    * Establishes a new connection over the given live transport.
@@ -87,6 +87,16 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
    * @param transportFuture The live transport the connection drives, once established.
    */
   GeminiLlmConnection(String modelName, CompletableFuture<GeminiLiveTransport> transportFuture) {
+    this(modelName, transportFuture, /* vertexAi= */ false);
+  }
+
+  /**
+   * Creates a connection that, when {@code vertexAi}, sends contents without part metadata, which
+   * the GenAI SDK rejects for Vertex AI.
+   */
+  GeminiLlmConnection(
+      String modelName, CompletableFuture<GeminiLiveTransport> transportFuture, boolean vertexAi) {
+    this.vertexAi = vertexAi;
     this.pendingTranscriptions = new PendingTranscriptions(isGemini3xLive(modelName));
     this.sendsAudioAndVideoSeparately =
         isGemini3xLive(modelName) || isGemini35LiveTranslate(modelName);
@@ -386,8 +396,9 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
   public Completable sendHistory(List<Content> history) {
     ImmutableList<Content> contents =
         history.stream()
-            .map(GeminiLlmConnection::filterReplayableParts)
+            .map(LiveHistory::replayableParts)
             .flatMap(Optional::stream)
+            .map(this::forBackend)
             .collect(toImmutableList());
     if (contents.isEmpty()) {
       logger.debug("No history to send after dropping audio and _adk_live artifact references.");
@@ -401,34 +412,8 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
             .build());
   }
 
-  /** Returns {@code content} with only its replayable parts, or empty if none remain. */
-  private static Optional<Content> filterReplayableParts(Content content) {
-    ImmutableList<Part> parts =
-        content.parts().orElse(ImmutableList.of()).stream()
-            .filter(part -> !isAudio(part) && !isAdkLiveArtifact(part))
-            .collect(toImmutableList());
-    return parts.isEmpty()
-        ? Optional.empty()
-        : Optional.of(content.toBuilder().parts(parts).build());
-  }
-
-  private static boolean isAudio(Part part) {
-    return part.inlineData().flatMap(Blob::mimeType).map(m -> m.startsWith("audio/")).orElse(false)
-        || part.fileData()
-            .flatMap(FileData::mimeType)
-            .map(m -> m.startsWith("audio/"))
-            .orElse(false);
-  }
-
-  /**
-   * Matches the {@code _adk_live} references that ADK Python and ADK Kotlin live runs save to a
-   * session.
-   */
-  private static boolean isAdkLiveArtifact(Part part) {
-    return part.fileData()
-        .flatMap(FileData::fileUri)
-        .map(uri -> uri.startsWith("artifact://") && uri.contains("/_adk_live/"))
-        .orElse(false);
+  private Content forBackend(Content content) {
+    return vertexAi ? GeminiUtil.withoutPartMetadata(content) : content;
   }
 
   @Override
@@ -444,7 +429,7 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
     if (functionResponses.isEmpty()) {
       return sendClientContentInternal(
           LiveSendClientContentParameters.builder()
-              .turns(ImmutableList.of(content))
+              .turns(ImmutableList.of(forBackend(content)))
               .turnComplete(!partial)
               .build());
     }

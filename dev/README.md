@@ -102,3 +102,19 @@ The application uses OpenTelemetry to capture telemetry data. To capture JDBC te
 No code changes are required to enable JDBC telemetry.
 
 For more information on how to configure the OpenTelemetry Java Agent, please refer to the [OpenTelemetry documentation](https://opentelemetry.io/docs/instrumentation/java/automatic/).
+
+## Agent directory confinement
+
+By default (`adk.agents.confine-to-source-dir=true`), `CompiledAgentLoader`
+loads compiled agent classes only from directories whose real path is within
+`adk.agents.source-dir` (which defaults to `.`, the current working directory).
+Directories outside `source-dir`, including symlinks or out-of-tree
+`adk.agents.build-output-dirs` entries whose resolved path escapes `source-dir`,
+are skipped with a warning.
+
+To allow loading compiled agents from outside `source-dir`, set:
+
+```properties
+adk.agents.confine-to-source-dir=false
+```
+>>>>>>> upstream/main

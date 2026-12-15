@@ -24,7 +24,6 @@ import static java.util.stream.Collectors.joining;
 
 import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.LlmAgent;
-import com.google.adk.annotations.Experimental;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableListMultimap;
 import com.google.common.collect.ImmutableSet;
@@ -46,7 +45,6 @@ import java.util.Set;
  * problem. Each rule rejects a graph that would otherwise fail confusingly at run time, or never
  * fail: a node nothing reaches never runs, and an unconditional cycle never terminates.
  */
-@Experimental
 final class GraphValidation {
 
   private GraphValidation() {}
@@ -68,8 +66,8 @@ final class GraphValidation {
   /**
    * Rejects an agent that a graph {@link LlmAgent} node, parallel or not, can hand off to, directly
    * or through other handoffs, if its name cannot be a node name, since the workflow runs it as a
-   * node. {@link Workflow} checks again when it runs, since a parent built after the graph can give
-   * the tree a mode.
+   * node. {@link Workflow} checks again when it runs, since a parent built after the graph can make
+   * the node a chat agent.
    */
   static void validateChildNodeAgentNames(List<Node> nodes) {
     for (Node node : nodes) {
@@ -155,30 +153,9 @@ final class GraphValidation {
                 + " history (session events) and cannot consume direct node inputs from preceding"
                 + " nodes. Please change the agent's mode to AgentMode.SINGLE_TURN."
                 + (agent.mode().isEmpty()
-                    ? " The agent has no mode, so it runs as AgentMode.CHAT because another agent"
-                        + " in its tree sets a mode."
+                    ? " The agent has no mode, so it runs as AgentMode.CHAT because it has a parent"
+                        + " or sub-agents."
                     : ""));
-      }
-    }
-  }
-
-  /**
-   * Rejects a chat or task agent in a workflow that runs inside another one, since the nested
-   * workflow ends while the agent still waits for an output.
-   */
-  static void validateNoChatAgentInNestedWorkflow(String workflowName, List<Edge> edges) {
-    for (Edge edge : edges) {
-      if (edge.to() instanceof LlmAgent agent && agent.waitForOutput()) {
-        throw invalid(
-            "The agent '"
-                + agent.name()
-                + "' runs with AgentMode."
-                + (agent.isChatNode() ? "CHAT" : "TASK")
-                + " in workflow '"
-                + workflowName
-                + "', which runs inside another workflow. This is not supported because the nested"
-                + " workflow ends while the agent still waits for an output. Run the agent in the"
-                + " outer workflow, or change its mode to AgentMode.SINGLE_TURN.");
       }
     }
   }

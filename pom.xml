@@ -17,7 +17,7 @@
 
   <groupId>com.google.adk</groupId>
   <artifactId>google-adk-parent</artifactId>
-  <version>1.16.2-SNAPSHOT</version><!-- {x-version-update:google-adk:current} -->
+  <version>2.0.1-SNAPSHOT</version><!-- {x-version-update:google-adk:current} -->
   <packaging>pom</packaging>
 
   <name>Google Agent Development Kit Maven Parent POM</name>
@@ -28,11 +28,12 @@
     <module>core</module>
     <module>dev</module>
     <module>maven_plugin</module>
-    <module>contrib/langchain4j</module>
-    <module>contrib/spring-ai</module>
     <module>contrib/planners</module>
     <module>contrib/firestore-session-service</module>
     <module>contrib/sarvam-ai</module>
+    <module>integrations/langchain4j</module>
+    <module>integrations/spring-ai</module>
+    <!-- Author: Sandeep Belgavi, Date: 2026-12-15 -->
     <module>examples</module>
     <module>tutorials/city-time-weather</module>
     <module>tutorials/live-audio-single-agent</module>
@@ -76,7 +77,7 @@
     <kotlin.version>2.3.21</kotlin.version>
     <dokka.version>2.2.0</dokka.version>
     <kotlinx-coroutines.version>1.11.0</kotlinx-coroutines.version>
-    <adk-kotlin.version>1.6.0</adk-kotlin.version>
+    <adk-kotlin.version>2.0.0</adk-kotlin.version>
     <reactor-core.version>3.7.0</reactor-core.version>
     <wiremock.version>2.35.1</wiremock.version>
     <assertj.version>3.27.7</assertj.version>

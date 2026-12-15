@@ -27,7 +27,6 @@ import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.Role;
 import com.google.adk.agents.RunConfig.ToolExecutionMode;
-import com.google.adk.annotations.Experimental;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
 import com.google.adk.events.ToolConfirmation;
@@ -50,7 +49,6 @@ import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.FunctionResponsePart;
 import com.google.genai.types.Part;
-import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.context.Context;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
@@ -588,7 +586,12 @@ public final class Functions {
                   toolOtelContext)
               .compose(Tracing.withContext(toolOtelContext))
               .doOnSuccess(event -> toolExecution.context().setFunctionResponseEvent(event))
-              .doOnError(toolExecution::setError);
+              // A child node waiting on the user pauses the tool call rather than failing it.
+              .doOnError(error -> {
+                if (!NodeRunner.isWaitSignal(error)) {
+                  toolExecution.setError(error);
+                }
+              });
         },
         ToolExecution::close);
   }
@@ -662,7 +665,6 @@ public final class Functions {
    *
    * <p>This method is only for use by Agent Development Kit.
    */
-  @Experimental
   public static boolean leftADelegationUnanswered(
       InvocationContext context, Map<String, BaseTool> tools) {
     // Only an agent that can delegate scans its events, so other agents cost what they did.
@@ -867,9 +869,9 @@ public final class Functions {
 
   private static Maybe<Map<String, Object>> callTool(
       BaseTool tool, Map<String, Object> args, ToolContext toolContext) {
+    // The tool span records the failure once, through Instrumentation.ToolExecution.
     return tool.runAsync(args, toolContext)
         .toMaybe()
-        .doOnError(t -> Span.current().recordException(t))
         .onErrorResumeNext(e ->
             Maybe.error(
                 // A child node's wait signal is an Error that must reach the flow unwrapped.

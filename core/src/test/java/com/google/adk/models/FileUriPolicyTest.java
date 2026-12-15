@@ -32,6 +32,116 @@ import org.junit.runners.JUnit4;
 public class FileUriPolicyTest {
 
   @Test
+  public void ownArtifactReference_admitsOnlyPlainReferencesToTheBoundSession() {
+    FileUriPolicy policy = FileUriPolicy.denyAll().forSession("app", "u1", "s1");
+    String prefix = "artifact://apps/app/users/u1/sessions/s1/artifacts/";
+
+    assertThat(policy.isAllowed(context(prefix + "report.pdf/versions/0"))).isTrue();
+    assertThat(policy.isAllowed(context(prefix + "dir/report.pdf/versions/12"))).isTrue();
+    for (String filename :
+        ImmutableList.of(
+            "../secret",
+            "a/../secret",
+            "a\u2028/../secret",
+            "a\u2029/../secret",
+            "a\u0085/../secret",
+            "..\\other\\secret",
+            "/etc/passwd",
+            "./x",
+            "a//b",
+            "a%2F..%2Fsecret",
+            "a?b",
+            "a#b",
+            "a\tb",
+            "user:secret.pdf",
+            "")) {
+      assertWithMessage(filename)
+          .that(policy.isAllowed(context(prefix + filename + "/versions/0")))
+          .isFalse();
+    }
+    assertThat(policy.isAllowed(context(prefix + "report.pdf/versions/x"))).isFalse();
+    assertThat(policy.isAllowed(context(prefix + "report.pdf"))).isFalse();
+    assertThat(
+            policy.isAllowed(
+                context("artifact://apps/app/users/u1/sessions/s2/artifacts/a/versions/0")))
+        .isFalse();
+    assertThat(policy.isAllowed(context("artifact://apps/app/users/u1/artifacts/a/versions/0")))
+        .isFalse();
+    assertThat(FileUriPolicy.denyAll().isAllowed(context(prefix + "report.pdf/versions/0")))
+        .isFalse();
+  }
+
+  @Test
+  public void ownArtifactReference_unsafeSessionIdsAdmitNothing() {
+    for (String sessionId : ImmutableList.of("..", ".", "s%2F1", "s\\1", "s?1", "user")) {
+      FileUriPolicy policy = FileUriPolicy.denyAll().forSession("app", "u1", sessionId);
+      assertWithMessage(sessionId)
+          .that(
+              policy.isAllowed(
+                  context(
+                      "artifact://apps/app/users/u1/sessions/"
+                          + sessionId
+                          + "/artifacts/a/versions/0")))
+          .isFalse();
+    }
+  }
+
+  @Test
+  public void withOwnArtifacts_keepsTheRestOfThePolicy() {
+    FileUriPolicy policy =
+        FileUriPolicy.builder()
+            .allowPrefix("gs://shared/inbox/")
+            .predicate(context -> context.uri().endsWith(".ok"))
+            .onDisallowed(DisallowedAction.REJECT)
+            .checkAllContent()
+            .build();
+
+    FileUriPolicy withArtifacts =
+        policy.withOwnArtifacts("artifacts").forSession("app", "user", "session");
+
+    assertThat(withArtifacts.onDisallowed()).isEqualTo(DisallowedAction.REJECT);
+    assertThat(withArtifacts.checksAllContent()).isTrue();
+    assertThat(withArtifacts.isAllowed(FileUriContext.of("gs://shared/inbox/a.pdf", null, null)))
+        .isTrue();
+    assertThat(withArtifacts.isAllowed(FileUriContext.of("gs://elsewhere/b.ok", null, null)))
+        .isTrue();
+    assertThat(
+            withArtifacts.isAllowed(
+                FileUriContext.of("gs://artifacts/app/user/session/report.pdf/0", null, null)))
+        .isTrue();
+    assertThat(withArtifacts.isAllowed(FileUriContext.of("gs://elsewhere/c.pdf", null, null)))
+        .isFalse();
+  }
+
+  @Test
+  public void withPlaceholders_keepsTheRestOfThePolicy() {
+    FileUriPolicy policy =
+        FileUriPolicy.builder()
+            .allowPrefix("gs://shared/inbox/")
+            .allowOwnArtifacts("artifacts")
+            .predicate(context -> context.uri().endsWith(".ok"))
+            .onDisallowed(DisallowedAction.REJECT)
+            .checkAllContent()
+            .build();
+
+    // Bound first, as ADK binds the policy to the session before replacing REJECT.
+    FileUriPolicy placeholder = policy.forSession("app", "user", "session").withPlaceholders();
+
+    assertThat(placeholder.onDisallowed()).isEqualTo(DisallowedAction.PLACEHOLDER);
+    assertThat(placeholder.checksAllContent()).isTrue();
+    assertThat(placeholder.isAllowed(FileUriContext.of("gs://shared/inbox/a.pdf", null, null)))
+        .isTrue();
+    assertThat(placeholder.isAllowed(FileUriContext.of("gs://elsewhere/b.ok", null, null)))
+        .isTrue();
+    assertThat(
+            placeholder.isAllowed(
+                FileUriContext.of("gs://artifacts/app/user/session/report.pdf/0", null, null)))
+        .isTrue();
+    assertThat(placeholder.isAllowed(FileUriContext.of("gs://elsewhere/c.pdf", null, null)))
+        .isFalse();
+  }
+
+  @Test
   public void denyAll_deniesEveryUri() {
     FileUriPolicy policy = FileUriPolicy.denyAll();
 
@@ -46,8 +156,131 @@ public class FileUriPolicyTest {
   }
 
   @Test
-  public void allowAll_deniesOtherSchemes() {
-    FileUriPolicy policy = FileUriPolicy.allowAll();
+  public void trustUriSchemes_admitsHostlessAndHostedUrisOfThatScheme() {
+    FileUriPolicy policy = FileUriPolicy.builder().trustUriSchemes("blobstore").build();
+
+    assertThat(allowed(policy, "blobstore:///blobstore/prod/support/upload/abc123")).isTrue();
+    assertThat(allowed(policy, "blobstore://blob-123")).isTrue();
+    assertThat(allowed(policy, "BLOBSTORE:///blobstore/prod/abc")).isTrue();
+  }
+
+  @Test
+  public void trustUriSchemes_admitsBlobstoreNamesAsAppsMintThem() {
+    FileUriPolicy policy = FileUriPolicy.builder().trustUriSchemes("blobstore").build();
+
+    for (String uri :
+        new String[] {
+          "blobstore:///blobstore/global/support-guidance/upload/prod/0b7e4c1a-1f2e-4d3c-9a8b-7c6d5e4f3a2b",
+          "blobstore:///support-guidance/clone/prod/global::0b7e4c1a-1f2e-4d3c",
+          "blobstore:///blobstore/prod:support-attachments/0b7e4c1a",
+        }) {
+      assertWithMessage(uri).that(allowed(policy, uri)).isTrue();
+    }
+  }
+
+  @Test
+  public void trustUriSchemes_keepsOtherSchemesDenied() {
+    FileUriPolicy policy = FileUriPolicy.builder().trustUriSchemes("blobstore").build();
+
+    assertThat(allowed(policy, "gs://victim-bucket/salaries.csv")).isFalse();
+    assertThat(allowed(policy, "other:///blobstore/prod/abc")).isFalse();
+    assertThat(allowed(policy, "files/abc-123")).isFalse();
+  }
+
+  @Test
+  public void trustUriSchemes_stillDeniesNeverSafeHostsAndTraversal() {
+    FileUriPolicy policy = FileUriPolicy.builder().trustUriSchemes("blobstore").build();
+
+    assertThat(allowed(policy, "blobstore:///blobstore/prod/../../etc/passwd")).isFalse();
+    assertThat(allowed(policy, "blobstore:///blobstore/%2e%2e/secret")).isFalse();
+    assertThat(allowed(policy, "blobstore://localhost/abc")).isFalse();
+    assertThat(allowed(policy, "blobstore://169.254.169.254/abc")).isFalse();
+    assertThat(allowed(policy, "blobstore:abc")).isFalse();
+  }
+
+  @Test
+  public void trustUriSchemes_deniesQueryFragmentAndHostSmuggling() {
+    FileUriPolicy policy = FileUriPolicy.builder().trustUriSchemes("blobstore").build();
+
+    for (String uri :
+        new String[] {
+          "blobstore:///prod/?/../../etc/passwd",
+          "blobstore:///prod/a#/../../etc/passwd",
+          "blobstore:///prod/?%2e%2e/secret",
+          "blobstore://?x=../../etc/passwd",
+          "blobstore://#../../etc/passwd",
+          "blobstore:////localhost/etc/passwd",
+          "blobstore:////169.254.169.254/computeMetadata/v1/",
+          "blobstore:/prod/abc",
+          "blobstore://u:p@localhost/abc",
+          "blobstore://[::1]/abc",
+          "blobstore:///prod/%252e%252e/secret",
+          "blobstore:///prod/..;x/secret",
+        }) {
+      assertWithMessage(uri).that(allowed(policy, uri)).isFalse();
+    }
+  }
+
+  @Test
+  public void trustUriSchemes_doesNotWidenTheSessionScopedArtifactCheck() {
+    FileUriPolicy policy =
+        FileUriPolicy.builder().trustUriSchemes("blobstore").build().forSession("app", "u", "s");
+
+    assertThat(
+            allowed(
+                policy,
+                "artifact://apps/app/users/other/sessions/s2/artifacts/secret.pdf/versions/0"))
+        .isFalse();
+  }
+
+  @Test
+  public void trustUriSchemes_rejectsSchemesThatCannotBeTrusted() {
+    FileUriPolicy.Builder builder = FileUriPolicy.builder();
+
+    for (String scheme :
+        new String[] {
+          "file",
+          "data",
+          "javascript",
+          "ftp",
+          "jar",
+          "gs",
+          "https",
+          "http",
+          "artifact",
+          "Blobstore",
+          "",
+          "1x",
+          null
+        }) {
+      assertThrows(IllegalArgumentException.class, () -> builder.trustUriSchemes(scheme));
+    }
+    assertThrows(
+        IllegalArgumentException.class, () -> builder.trustUriSchemes("blobstore", "file"));
+    assertThat(allowed(builder.build(), "blobstore:///prod/abc")).isFalse();
+  }
+
+  @Test
+  public void trustUriSchemes_survivesPolicyCopies() {
+    FileUriPolicy policy =
+        FileUriPolicy.builder()
+            .trustUriSchemes("blobstore")
+            .onDisallowed(FileUriPolicy.DisallowedAction.REJECT)
+            .build()
+            .withPlaceholders()
+            .withOwnArtifacts("artifacts")
+            .forSession("app", "user", "session");
+
+    assertThat(allowed(policy, "blobstore:///blobstore/prod/abc")).isTrue();
+  }
+
+  private static boolean allowed(FileUriPolicy policy, String uri) {
+    return policy.isAllowed(FileUriContext.of(uri, null, null));
+  }
+
+  @Test
+  public void allowStandardUris_deniesOtherSchemes() {
+    FileUriPolicy policy = FileUriPolicy.allowStandardUris();
 
     for (String uri :
         ImmutableList.of(
@@ -78,8 +311,8 @@ public class FileUriPolicyTest {
   }
 
   @Test
-  public void allowAll_admitsOrdinaryUris() {
-    FileUriPolicy policy = FileUriPolicy.allowAll();
+  public void allowStandardUris_admitsOrdinaryUris() {
+    FileUriPolicy policy = FileUriPolicy.allowStandardUris();
 
     assertThat(policy.isAllowed(context("gs://bucket/path/f.pdf"))).isTrue();
     assertThat(policy.isAllowed(context("https://example.com/f.png?x=1"))).isTrue();
@@ -99,9 +332,9 @@ public class FileUriPolicyTest {
     FileUriContext nonAsciiAndBraces =
         context("gs://artifacts/app/user/session/caf\u00e9 {d}.md/0");
 
-    assertThat(FileUriPolicy.allowAll().isAllowed(spaces)).isTrue();
-    assertThat(FileUriPolicy.allowAll().isAllowed(percentAndBrackets)).isTrue();
-    assertThat(FileUriPolicy.allowAll().isAllowed(nonAsciiAndBraces)).isTrue();
+    assertThat(FileUriPolicy.allowStandardUris().isAllowed(spaces)).isTrue();
+    assertThat(FileUriPolicy.allowStandardUris().isAllowed(percentAndBrackets)).isTrue();
+    assertThat(FileUriPolicy.allowStandardUris().isAllowed(nonAsciiAndBraces)).isTrue();
     assertThat(prefixes.isAllowed(spaces)).isTrue();
     assertThat(prefixes.isAllowed(percentAndBrackets)).isTrue();
     assertThat(prefixes.isAllowed(nonAsciiAndBraces)).isTrue();
@@ -113,7 +346,7 @@ public class FileUriPolicyTest {
     // The host is shorter than the scheme, so the path's first slash comes soon after "://".
     FileUriContext shortHost = context("https://a.co/my report.pdf");
 
-    assertThat(FileUriPolicy.allowAll().isAllowed(shortHost)).isTrue();
+    assertThat(FileUriPolicy.allowStandardUris().isAllowed(shortHost)).isTrue();
     assertThat(FileUriPolicy.allowPrefixes("https://a.co/").isAllowed(shortHost)).isTrue();
   }
 
@@ -126,7 +359,7 @@ public class FileUriPolicyTest {
             FileUriPolicy.allowPrefixes("https://firebasestorage.googleapis.com/v0/b/bkt/o/")
                 .isAllowed(context(firebaseLink)))
         .isTrue();
-    assertThat(FileUriPolicy.allowAll().isAllowed(context(firebaseLink))).isTrue();
+    assertThat(FileUriPolicy.allowStandardUris().isAllowed(context(firebaseLink))).isTrue();
   }
 
   @Test
@@ -140,14 +373,16 @@ public class FileUriPolicyTest {
   }
 
   @Test
-  public void allowAll_admitsPathsWithEmptySegments() {
+  public void allowStandardUris_admitsPathsWithEmptySegments() {
     // These stay on the URI's own host and under its prefix even where "//" is collapsed.
     for (String uri :
         ImmutableList.of(
             "https://example.com/a//b",
             "https://web.archive.org/web/2020/https://example.com/x",
             "gs://bucket//f")) {
-      assertWithMessage(uri).that(FileUriPolicy.allowAll().isAllowed(context(uri))).isTrue();
+      assertWithMessage(uri)
+          .that(FileUriPolicy.allowStandardUris().isAllowed(context(uri)))
+          .isTrue();
     }
     assertThat(
             FileUriPolicy.allowPrefixes("https://example.com/inbox/")
@@ -156,10 +391,12 @@ public class FileUriPolicyTest {
   }
 
   @Test
-  public void allowAll_admitsHostWithTrailingDot() {
+  public void allowStandardUris_admitsHostWithTrailingDot() {
     // A fully qualified name may end in "."; denied hosts stay denied with or without it.
-    assertThat(FileUriPolicy.allowAll().isAllowed(context("https://cdn.example.com./f"))).isTrue();
-    assertThat(FileUriPolicy.allowAll().isAllowed(context("http://localhost./f"))).isFalse();
+    assertThat(FileUriPolicy.allowStandardUris().isAllowed(context("https://cdn.example.com./f")))
+        .isTrue();
+    assertThat(FileUriPolicy.allowStandardUris().isAllowed(context("http://localhost./f")))
+        .isFalse();
   }
 
   @Test
@@ -171,12 +408,12 @@ public class FileUriPolicyTest {
   }
 
   @Test
-  public void filesApiName_isAdmittedOnlyByAllowAllOrPredicate() {
+  public void filesApiName_isAdmittedOnlyByAllowStandardUrisOrPredicate() {
     FileUriContext filesApiName = context("files/abc-123");
 
     assertThat(FileUriPolicy.denyAll().isAllowed(filesApiName)).isFalse();
     assertThat(FileUriPolicy.allowPrefixes("gs://inbox/in/").isAllowed(filesApiName)).isFalse();
-    assertThat(FileUriPolicy.allowAll().isAllowed(filesApiName)).isTrue();
+    assertThat(FileUriPolicy.allowStandardUris().isAllowed(filesApiName)).isTrue();
     assertThat(
             FileUriPolicy.builder()
                 .predicate(c -> c.uri().startsWith("files/"))
@@ -433,7 +670,7 @@ public class FileUriPolicyTest {
     assertThat(bound.isAllowed(context("gs://artifacts/app/u2/s1/a.pdf/0"))).isFalse();
     assertThat(bound.allowsOwnArtifacts()).isTrue();
     assertThat(bound.onDisallowed()).isEqualTo(DisallowedAction.PLACEHOLDER);
-    assertThat(FileUriPolicy.allowAll().allowsOwnArtifacts()).isFalse();
+    assertThat(FileUriPolicy.allowStandardUris().allowsOwnArtifacts()).isFalse();
   }
 
   @Test
