@@ -16,7 +16,10 @@
 
 package com.google.adk.models;
 
+import com.google.adk.annotations.Experimental;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.primitives.Ints;
 import com.google.genai.types.Content;
 import com.google.genai.types.FinishReason;
@@ -27,6 +30,7 @@ import com.google.genai.types.GroundingMetadata;
 import com.google.genai.types.Part;
 import com.google.genai.types.PartialArg;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -37,16 +41,22 @@ import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Aggregates the chunks of one streamed model turn into partial responses and one final response
  * holding the whole turn.
  *
- * <p>Pass each chunk to {@link #processRawResponse}, or to {@link #processResponse} once converted
- * to an {@link LlmResponse}, then call {@link #aggregate} once the stream ends. An instance handles
- * a single stream and is not thread-safe.
+ * <p>Pass each chunk to {@link #processResponse}, then call {@link #aggregate} once the stream
+ * ends. An instance handles a single stream and is not thread-safe.
+ *
+ * <p>This class is only for use by Agent Development Kit.
  */
-final class StreamingResponseAggregator {
+@Experimental
+public final class StreamingResponseAggregator {
+  private static final Logger logger = LoggerFactory.getLogger(StreamingResponseAggregator.class);
+
   /** The largest list index a streamed argument path may set, as in ADK Python. */
   private static final int MAX_ARRAY_INDEX = 10_000;
 
@@ -73,6 +83,7 @@ final class StreamingResponseAggregator {
 
   private final List<Part> accumulatedSequence = new ArrayList<>();
   private final StringBuilder currentTextBuffer = new StringBuilder();
+  private final boolean dedupByModelId;
   private boolean currentTextIsThought;
   // Kept apart from the streamed call's signature so interleaved chunks cannot swap them.
   private byte @Nullable [] currentTextThoughtSignature = null;
@@ -98,30 +109,45 @@ final class StreamingResponseAggregator {
   private int currentFcIndex = -1;
 
   /**
-   * Processes {@code response} as {@link #processResponse} does, and also keeps the finish message
-   * of the candidate that sets the finish reason, so the final response can carry it as the error
-   * message.
+   * Creates an aggregator whose final response keeps one function call per model-provided ID, as
+   * ADK Python's does.
    */
-  Optional<LlmResponse> processRawResponse(GenerateContentResponse response) {
-    response
-        .candidates()
-        .flatMap(candidates -> candidates.stream().findFirst())
-        .filter(candidate -> candidate.finishReason().isPresent())
-        .ifPresent(candidate -> finishMessage = candidate.finishMessage().orElse(null));
-    return processResponse(LlmResponse.create(response));
+  public StreamingResponseAggregator() {
+    this(/* dedupByModelId= */ true);
+  }
+
+  private StreamingResponseAggregator(boolean dedupByModelId) {
+    this.dedupByModelId = dedupByModelId;
+  }
+
+  /**
+   * Returns an aggregator whose final response keeps every function call, for a provider that sends
+   * each call once, keyed by its position, so two calls with one ID are two calls.
+   *
+   * <p>This method is only for use by Agent Development Kit.
+   */
+  @Experimental
+  public static StreamingResponseAggregator keepingRepeatedModelIds() {
+    return new StreamingResponseAggregator(/* dedupByModelId= */ false);
   }
 
   /**
    * Accumulates {@code response} and returns it as a partial response in which every function call
    * carries an ID: its own model-provided ID, or else the ID of the call it belongs to. A call
    * without a name also gets an ID, though it is left out of the final response. Returns empty if
-   * the chunk carries no content, such as a metadata-only chunk. Unlike {@link
-   * #processRawResponse}, it does not keep the finish message.
+   * the chunk carries no content, such as a metadata-only chunk. A chunk with a finish reason also
+   * gives the final response its error message.
    */
-  Optional<LlmResponse> processResponse(LlmResponse response) {
+  public Optional<LlmResponse> processResponse(LlmResponse response) {
+    Objects.requireNonNull(response);
     lastResponse = response;
     response.usageMetadata().ifPresent(usage -> usageMetadata = usage);
-    response.finishReason().ifPresent(reason -> finishReason = reason);
+    response
+        .finishReason()
+        .ifPresent(reason -> {
+          finishReason = reason;
+          finishMessage = response.errorMessage().orElse(null);
+        });
     response.groundingMetadata().ifPresent(grounding -> groundingMetadata = grounding);
     List<Part> parts = response.content().flatMap(Content::parts).orElse(ImmutableList.of());
     // Only terminators: a dropped part, such as a nameless function call, must not reach the final.
@@ -138,13 +164,14 @@ final class StreamingResponseAggregator {
 
   /**
    * Returns the final, non-partial response: every accumulated part except function calls that
-   * repeat a model-provided ID, or else the latest content made only of stream terminators, with
-   * the latest usage, finish reason and grounding metadata; other fields come from the last chunk.
-   * Once a finish reason is seen, the error code is that reason unless it is STOP, and the error
-   * message is the finish message kept by {@link #processRawResponse} for an error, or else
-   * cleared. Returns empty only if no chunk was processed.
+   * repeat a model-provided ID (unless created by {@link #keepingRepeatedModelIds}), or else the
+   * latest content made only of stream terminators, with the latest usage, finish reason and
+   * grounding metadata; other fields come from the last chunk. Once a finish reason is seen, the
+   * error code is that reason unless it is STOP, and the error message is the message of the chunk
+   * that set it for an error, or else cleared. Merged plain text carries {@code thought=false},
+   * where ADK Python leaves the flag unset. Returns empty only if no chunk was processed.
    */
-  Optional<LlmResponse> aggregate() {
+  public Optional<LlmResponse> aggregate() {
     if (lastResponse == null) {
       return Optional.empty();
     }
@@ -175,9 +202,27 @@ final class StreamingResponseAggregator {
                     ? terminatorContent
                     : Content.builder()
                         .role("model")
-                        .parts(deduplicateFunctionCalls(accumulatedSequence))
+                        .parts(
+                            dedupByModelId
+                                ? deduplicateFunctionCalls(accumulatedSequence)
+                                : new ArrayList<>(accumulatedSequence))
                         .build())
             .build());
+  }
+
+  /**
+   * Processes {@code response} as {@code processResponse(LlmResponse.create(response))} does, but
+   * takes the finish message from the candidate that sets the finish reason, which {@link
+   * LlmResponse#create} keeps only for a candidate without parts.
+   */
+  Optional<LlmResponse> processRawResponse(GenerateContentResponse response) {
+    Optional<LlmResponse> partial = processResponse(LlmResponse.create(response));
+    response
+        .candidates()
+        .flatMap(candidates -> candidates.stream().findFirst())
+        .filter(candidate -> candidate.finishReason().isPresent())
+        .ifPresent(candidate -> finishMessage = candidate.finishMessage().orElse(null));
+    return partial;
   }
 
   /**
@@ -189,15 +234,52 @@ final class StreamingResponseAggregator {
     Set<String> seenModelIds = new HashSet<>();
     List<Part> result = new ArrayList<>(parts.size());
     for (Part part : parts) {
-      String id = part.functionCall().flatMap(FunctionCall::id).orElse("");
-      if (!id.isEmpty()
-          && !FunctionCallIds.isClientGeneratedFunctionCallId(id)
-          && !seenModelIds.add(id)) {
+      String id = modelProvidedId(part);
+      if (id != null && !seenModelIds.add(id)) {
         continue;
       }
       result.add(part);
     }
+    // A different call under a kept ID won't run; ADK Python drops it without a log.
+    int conflicting = result.size() < parts.size() ? droppedConflictingCalls(parts) : 0;
+    if (conflicting > 0) {
+      logger.warn(
+          "Dropped {} function call(s) that share a model-provided ID with a different call.",
+          conflicting);
+    }
     return result;
+  }
+
+  /**
+   * Returns how many of the calls {@link #deduplicateFunctionCalls} drops have another name or
+   * other arguments than the call kept under their model-provided ID.
+   */
+  @VisibleForTesting
+  static int droppedConflictingCalls(List<Part> parts) {
+    Map<String, FunctionCall> firstByModelId = new HashMap<>();
+    int conflicting = 0;
+    for (Part part : parts) {
+      String id = modelProvidedId(part);
+      if (id == null) {
+        continue;
+      }
+      FunctionCall call = part.functionCall().get();
+      FunctionCall first = firstByModelId.putIfAbsent(id, call);
+      if (first != null && !sameNameAndArgs(first, call)) {
+        conflicting++;
+      }
+    }
+    return conflicting;
+  }
+
+  private static boolean sameNameAndArgs(FunctionCall a, FunctionCall b) {
+    return a.name().equals(b.name())
+        && a.args().orElse(ImmutableMap.of()).equals(b.args().orElse(ImmutableMap.of()));
+  }
+
+  private static @Nullable String modelProvidedId(Part part) {
+    String id = part.functionCall().flatMap(FunctionCall::id).orElse("");
+    return id.isEmpty() || FunctionCallIds.isClientGeneratedFunctionCallId(id) ? null : id;
   }
 
   /**

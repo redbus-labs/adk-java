@@ -20,7 +20,7 @@
   <parent>
     <groupId>com.google.adk</groupId>
     <artifactId>google-adk-parent</artifactId>
-    <version>1.16.1-SNAPSHOT</version><!-- {x-version-update:google-adk:current} -->
+    <version>2.0.1-SNAPSHOT</version><!-- {x-version-update:google-adk:current} -->
   </parent>
 
   <artifactId>google-adk-tokt</artifactId>
@@ -111,9 +111,6 @@
           <jvmTarget>${java.version}</jvmTarget>
           <args>
             <arg>-opt-in=kotlin.time.ExperimentalTime</arg>
-            <!-- Required by adk-kotlin.version before 2.0, which removes these markers. -->
-            <arg>-opt-in=com.google.adk.kt.annotations.ExperimentalLiveApi</arg>
-            <arg>-opt-in=com.google.adk.kt.annotations.ExperimentalWorkflowApi</arg>
           </args>
         </configuration>
         <executions>
