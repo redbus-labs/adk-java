@@ -16,19 +16,25 @@
 
 package com.google.adk.telemetry;
 
+import static com.google.common.base.Strings.nullToEmpty;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.google.adk.JsonBaseModel;
 import com.google.adk.agents.InvocationContext;
+import com.google.adk.annotations.Experimental;
 import com.google.adk.events.Event;
+import com.google.adk.models.BaseLlm;
 import com.google.adk.models.LlmRequest;
 import com.google.adk.models.LlmResponse;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.genai.types.Content;
+import com.google.genai.types.FinishReason;
 import com.google.genai.types.FunctionResponse;
+import com.google.genai.types.GenerateContentResponseUsageMetadata;
 import com.google.genai.types.Part;
 import com.google.genai.types.ThinkingConfig;
 import io.opentelemetry.api.GlobalOpenTelemetry;
@@ -60,9 +66,14 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.jspecify.annotations.Nullable;
 import org.reactivestreams.Publisher;
 import org.reactivestreams.Subscriber;
@@ -84,7 +95,19 @@ public class Tracing {
   private static final String EXECUTE_TOOL_OPERATION = "execute_tool";
   private static final String SEND_DATA_OPERATION = "send_data";
   private static final String CALL_LLM_OPERATION = "call_llm";
+  private static final String GENERATE_CONTENT_OPERATION = "generate_content";
+  private static final ImmutableList<Pattern> MODEL_PATHS =
+      ImmutableList.of(
+          Pattern.compile("^projects/[^/]+/locations/[^/]+/publishers/[^/]+/models/(.+)$"),
+          Pattern.compile("^apigee/(?:[^/]+/)?(?:[^/]+/)?(.+)$"));
+  private static final AttributeKey<String> ERROR_TYPE = AttributeKey.stringKey("error.type");
+  private static final Pattern CLAUDE_MODEL =
+      Pattern.compile("^claude[-.]", Pattern.CASE_INSENSITIVE);
+  private static final ImmutableSet<String> RESOURCE_COLLECTION_SEGMENTS =
+      ImmutableSet.of("endpoints", "locations", "models", "projects", "publishers", "tunedmodels");
 
+  private static final AttributeKey<String> GEN_AI_RESPONSE_MODEL =
+      AttributeKey.stringKey("gen_ai.response.model");
   private static final AttributeKey<List<String>> GEN_AI_RESPONSE_FINISH_REASONS =
       AttributeKey.stringArrayKey("gen_ai.response.finish_reasons");
 
@@ -144,11 +167,106 @@ public class Tracing {
   @SuppressWarnings("NonFinalStaticField")
   private static Tracer tracer = GlobalOpenTelemetry.getTracer("gcp.vertex.agent");
 
-  private static final boolean CAPTURE_MESSAGE_CONTENT_IN_SPANS =
+  @SuppressWarnings("NonFinalStaticField")
+  private static volatile boolean captureMessageContentInSpans =
       Boolean.parseBoolean(
           System.getenv().getOrDefault("ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", "false"));
 
+  private static final String GENAI_API_EXCEPTION = "com.google.genai.errors.ApiException";
+
   private Tracing() {}
+
+  /** Returns whether spans may record message content. */
+  static boolean capturesMessageContent() {
+    return captureMessageContentInSpans;
+  }
+
+  /**
+   * Describes {@code error} for an ERROR status as OpenTelemetry does: class name and message. For
+   * internal ADK use only.
+   */
+  @Experimental
+  public static String failureDescription(Throwable error) {
+    return className(unwrapFailure(error)) + ": " + failureMessage(error);
+  }
+
+  /**
+   * Returns the message of {@code error}, or of the error it only wraps. For internal ADK use only.
+   */
+  @Experimental
+  public static String failureMessage(Throwable error) {
+    return nullToEmpty(unwrapFailure(error).getMessage());
+  }
+
+  /**
+   * Records {@code error}'s {@code error.type} and an ERROR status on {@code span}. As in ADK
+   * Kotlin, the exception event and {@code description}, which can carry user data, need content
+   * capture; otherwise the status names the error type. For internal ADK use only.
+   */
+  @Experimental
+  public static void recordFailure(Span span, Throwable error, @Nullable String description) {
+    String type = errorType(error);
+    span.setAttribute(ERROR_TYPE, type);
+    if (captureMessageContentInSpans) {
+      span.recordException(error);
+      span.setStatus(StatusCode.ERROR, nullToEmpty(description));
+    } else {
+      span.setStatus(StatusCode.ERROR, type);
+    }
+  }
+
+  /**
+   * Returns the {@code error.type} for {@code error}: the HTTP status code of a GenAI API error,
+   * since the SDK raises one class for every 4xx, else the class name.
+   */
+  static String errorType(Throwable error) {
+    Throwable described = unwrapFailure(error);
+    Integer code = genAiErrorCode(described);
+    if (code != null) {
+      return String.valueOf(code);
+    }
+    return className(described);
+  }
+
+  private static String className(Throwable error) {
+    String name = error.getClass().getSimpleName();
+    return name.isEmpty() ? "Exception" : name;
+  }
+
+  /**
+   * Returns the error {@code error} only wraps, such as a failure of the async GenAI client or a
+   * tool's checked exception in a plain {@link RuntimeException}, else {@code error} itself.
+   */
+  private static Throwable unwrapFailure(Throwable error) {
+    Throwable unwrapped = error;
+    // Bounded, since a cause chain can loop.
+    for (int i = 0; i < 2 && isWrapper(unwrapped); i++) {
+      unwrapped = unwrapped.getCause();
+    }
+    return unwrapped;
+  }
+
+  private static boolean isWrapper(Throwable error) {
+    return error.getCause() != null
+        && (error instanceof ExecutionException || error.getClass() == RuntimeException.class);
+  }
+
+  /**
+   * Returns the HTTP status code of {@code error} if it is a GenAI API error, else null. Found by
+   * name because the Android build of the GenAI SDK has no error classes.
+   */
+  private static @Nullable Integer genAiErrorCode(Throwable error) {
+    for (Class<?> type = error.getClass(); type != null; type = type.getSuperclass()) {
+      if (type.getName().equals(GENAI_API_EXCEPTION)) {
+        try {
+          return (Integer) type.getMethod("code").invoke(error);
+        } catch (ReflectiveOperationException | ClassCastException e) {
+          return null;
+        }
+      }
+    }
+    return null;
+  }
 
   private static void setInvocationAttributes(
       Span span, InvocationContext invocationContext, String eventId) {
@@ -167,7 +285,7 @@ public class Tracing {
   }
 
   private static void setJsonAttribute(Span span, AttributeKey<String> key, Object value) {
-    if (!CAPTURE_MESSAGE_CONTENT_IN_SPANS) {
+    if (!captureMessageContentInSpans) {
       span.setAttribute(key, "{}");
       return;
     }
@@ -186,6 +304,11 @@ public class Tracing {
   /** Sets the OpenTelemetry instance to be used for tracing. This is for testing purposes only. */
   public static void setTracerForTesting(Tracer tracer) {
     Tracing.tracer = tracer;
+  }
+
+  /** Sets whether spans record message content. This is for testing purposes only. */
+  public static void setCaptureMessageContentForTesting(boolean capture) {
+    captureMessageContentInSpans = capture;
   }
 
   /**
@@ -226,7 +349,27 @@ public class Tracing {
       Map<String, Object> args,
       @Nullable Event functionResponseEvent,
       @Nullable Throwable error) {
+    traceToolExecution(
+        span, toolName, toolDescription, toolType, args, functionResponseEvent, error, null);
+  }
+
+  /**
+   * Traces a tool execution as {@link #traceToolExecution(Span, String, String, String, Map, Event,
+   * Throwable)} does, and names {@code agentName} as the agent that called the tool.
+   */
+  static void traceToolExecution(
+      Span span,
+      String toolName,
+      String toolDescription,
+      String toolType,
+      Map<String, Object> args,
+      @Nullable Event functionResponseEvent,
+      @Nullable Throwable error,
+      @Nullable String agentName) {
     span.setAttribute(GEN_AI_OPERATION_NAME, EXECUTE_TOOL_OPERATION);
+    if (agentName != null) {
+      span.setAttribute(GEN_AI_AGENT_NAME, agentName);
+    }
     span.setAttribute(GEN_AI_TOOL_NAME, toolName);
     span.setAttribute(GEN_AI_TOOL_DESCRIPTION, toolDescription);
     span.setAttribute(GEN_AI_TOOL_TYPE, toolType);
@@ -261,8 +404,7 @@ public class Tracing {
     span.setAttribute(ADK_LLM_RESPONSE, "{}");
 
     if (error != null) {
-      span.setStatus(StatusCode.ERROR, error.getMessage());
-      span.recordException(error);
+      recordFailure(span, error, failureDescription(error));
     }
   }
 
@@ -320,70 +462,217 @@ public class Tracing {
     setJsonAttribute(span, ADK_LLM_RESPONSE, llmResponse);
 
     if (error != null) {
-      span.setStatus(StatusCode.ERROR, error.getMessage());
-      span.recordException(error);
+      recordFailure(span, error, failureDescription(error));
     }
 
     llmRequest
         .config()
-        .ifPresent(
-            config -> {
-              config
-                  .topP()
-                  .ifPresent(topP -> span.setAttribute(GEN_AI_REQUEST_TOP_P, topP.doubleValue()));
-              config
-                  .maxOutputTokens()
-                  .ifPresent(
-                      maxTokens ->
-                          span.setAttribute(GEN_AI_REQUEST_MAX_TOKENS, maxTokens.longValue()));
-              config
-                  .thinkingConfig()
-                  .flatMap(ThinkingConfig::thinkingBudget)
-                  .ifPresent(
-                      budget ->
-                          span.setAttribute(
-                              GEN_AI_USAGE_REASONING_TOKENS_LIMIT, budget.longValue()));
-              // OTel wants the exact string sent to the provider, which toString() returns.
-              config
-                  .thinkingConfig()
-                  .flatMap(ThinkingConfig::thinkingLevel)
-                  .ifPresent(
-                      level -> span.setAttribute(GEN_AI_REQUEST_REASONING_LEVEL, level.toString()));
-            });
+        .ifPresent(config -> {
+          config
+              .topP()
+              .ifPresent(topP -> span.setAttribute(GEN_AI_REQUEST_TOP_P, exactDouble(topP)));
+          config
+              .maxOutputTokens()
+              .ifPresent(
+                  maxTokens -> span.setAttribute(GEN_AI_REQUEST_MAX_TOKENS, maxTokens.longValue()));
+          config
+              .thinkingConfig()
+              .flatMap(ThinkingConfig::thinkingBudget)
+              .ifPresent(budget ->
+                  span.setAttribute(GEN_AI_USAGE_REASONING_TOKENS_LIMIT, budget.longValue()));
+          // OTel wants the exact string sent to the provider, which toString() returns.
+          config
+              .thinkingConfig()
+              .flatMap(ThinkingConfig::thinkingLevel)
+              .ifPresent(
+                  level -> span.setAttribute(GEN_AI_REQUEST_REASONING_LEVEL, level.toString()));
+        });
+    llmResponse.usageMetadata().ifPresent(usage -> recordTokenUsage(span, usage));
+    // The model the response names, else the requested one, as in Python ADK's schema v1.
     llmResponse
-        .usageMetadata()
-        .ifPresent(
-            usage -> {
-              if (usage.promptTokenCount().isPresent()
-                  || usage.toolUsePromptTokenCount().isPresent()) {
-                span.setAttribute(
-                    GEN_AI_USAGE_INPUT_TOKENS,
-                    (long) usage.promptTokenCount().orElse(0)
-                        + usage.toolUsePromptTokenCount().orElse(0));
-              }
-              // According to OpenTelemetry Semantic Conventions:
-              // https://github.com/open-telemetry/semantic-conventions/blob/v1.41.0/docs/registry/attributes/gen-ai.md
-              // gen_ai.usage.reasoning.output_tokens (thoughts_token_count) SHOULD be included in
-              // gen_ai.usage.output_tokens.
-              Optional<Integer> candidates = usage.candidatesTokenCount();
-              Optional<Integer> thoughts = usage.thoughtsTokenCount();
-              if (candidates.isPresent() || thoughts.isPresent()) {
-                span.setAttribute(
-                    GEN_AI_USAGE_OUTPUT_TOKENS, (long) candidates.orElse(0) + thoughts.orElse(0));
-              }
-              thoughts.ifPresent(
-                  tokens -> span.setAttribute(GEN_AI_USAGE_REASONING_OUTPUT_TOKENS, (long) tokens));
-              usage
-                  .cachedContentTokenCount()
-                  .ifPresent(
-                      tokens ->
-                          span.setAttribute(GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS, (long) tokens));
-            });
-    llmResponse
-        .finishReason()
-        .map(reason -> reason.knownEnum().name().toLowerCase(Locale.ROOT))
+        .modelVersion()
+        .or(llmRequest::model)
+        .ifPresent(model -> span.setAttribute(GEN_AI_RESPONSE_MODEL, model));
+    reportedFinishReason(llmResponse)
         .ifPresent(
             reason -> span.setAttribute(GEN_AI_RESPONSE_FINISH_REASONS, ImmutableList.of(reason)));
+  }
+
+  /**
+   * Records token usage as OpenTelemetry's GenAI conventions name it: input tokens sum prompt and
+   * tool-use tokens, and output tokens sum candidate and reasoning tokens.
+   */
+  private static void recordTokenUsage(Span span, GenerateContentResponseUsageMetadata usage) {
+    if (usage.promptTokenCount().isPresent() || usage.toolUsePromptTokenCount().isPresent()) {
+      span.setAttribute(
+          GEN_AI_USAGE_INPUT_TOKENS,
+          (long) usage.promptTokenCount().orElse(0) + usage.toolUsePromptTokenCount().orElse(0));
+    }
+    Optional<Integer> candidates = usage.candidatesTokenCount();
+    Optional<Integer> thoughts = usage.thoughtsTokenCount();
+    if (candidates.isPresent() || thoughts.isPresent()) {
+      span.setAttribute(
+          GEN_AI_USAGE_OUTPUT_TOKENS, (long) candidates.orElse(0) + thoughts.orElse(0));
+    }
+    thoughts.ifPresent(
+        tokens -> span.setAttribute(GEN_AI_USAGE_REASONING_OUTPUT_TOKENS, (long) tokens));
+    usage
+        .cachedContentTokenCount()
+        .ifPresent(
+            tokens -> span.setAttribute(GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS, (long) tokens));
+  }
+
+  /**
+   * Returns a transformer that runs a model's response stream in a {@code generate_content <model>}
+   * span under {@code callLlmContext}, as Python ADK's schema v1 does. The span ends at the first
+   * complete response with a finish reason, else when the stream ends, and records a failure even
+   * one a callback recovers. For internal ADK use only.
+   */
+  @Experimental
+  public static FlowableTransformer<LlmResponse, LlmResponse> traceGenerateContent(
+      Context callLlmContext,
+      BaseLlm llm,
+      LlmRequest llmRequest,
+      InvocationContext invocationContext,
+      String eventId) {
+    return upstream ->
+        Flowable.defer(() -> {
+          String model = llmRequest.model().orElse(llm.model());
+          Span span =
+              tracer
+                  .spanBuilder((GENERATE_CONTENT_OPERATION + " " + model).trim())
+                  .setParent(callLlmContext)
+                  .startSpan();
+          span.setAttribute(GEN_AI_SYSTEM, genAiSystemName(model));
+          span.setAttribute(GEN_AI_OPERATION_NAME, GENERATE_CONTENT_OPERATION);
+          span.setAttribute(GEN_AI_REQUEST_MODEL, model);
+          llmRequest
+              .config()
+              .ifPresent(config -> {
+                config
+                    .topP()
+                    .ifPresent(topP -> span.setAttribute(GEN_AI_REQUEST_TOP_P, exactDouble(topP)));
+                config
+                    .maxOutputTokens()
+                    .ifPresent(
+                        tokens -> span.setAttribute(GEN_AI_REQUEST_MAX_TOKENS, (long) tokens));
+              });
+          span.setAttribute(GEN_AI_AGENT_NAME, invocationContext.agent().name());
+          if (invocationContext.session() != null) {
+            span.setAttribute(GEN_AI_CONVERSATION_ID, invocationContext.session().id());
+          }
+          span.setAttribute(ADK_EVENT_ID, eventId);
+          span.setAttribute(ADK_INVOCATION_ID, invocationContext.invocationId());
+          AtomicBoolean ended = new AtomicBoolean();
+          Runnable end =
+              () -> {
+                if (ended.compareAndSet(false, true)) {
+                  span.end();
+                }
+              };
+          // The model's stream runs in the span; callbacks downstream keep call_llm's context.
+          return upstream
+              .compose(withContext(callLlmContext.with(span)))
+              .compose(withContext(callLlmContext))
+              .doOnNext(response -> {
+                // A streamed chunk is not recorded: the complete response after it is.
+                if (ended.get() || response.partial().orElse(false)) {
+                  return;
+                }
+                response.usageMetadata().ifPresent(usage -> recordTokenUsage(span, usage));
+                // The model the response names, else the requested one, as in Python ADK.
+                span.setAttribute(GEN_AI_RESPONSE_MODEL, response.modelVersion().orElse(model));
+                reportedFinishReason(response)
+                    .ifPresent(reason -> {
+                      span.setAttribute(GEN_AI_RESPONSE_FINISH_REASONS, ImmutableList.of(reason));
+                      end.run();
+                    });
+              })
+              .doOnError(error -> {
+                if (!ended.get()) {
+                  recordFailure(span, error, failureDescription(error));
+                }
+                end.run();
+              })
+              .doOnComplete(end::run)
+              // After a cancel has reached the model's stream, so the span never ends first.
+              .doFinally(end::run);
+        });
+  }
+
+  /**
+   * Returns the finish reason {@code response} reports, as Python ADK does; an unset one is none.
+   */
+  private static Optional<String> reportedFinishReason(LlmResponse response) {
+    return response
+        .finishReason()
+        .map(FinishReason::toString)
+        .filter(
+            reason -> !reason.isEmpty() && !reason.equalsIgnoreCase("FINISH_REASON_UNSPECIFIED"))
+        .map(reason -> reason.toLowerCase(Locale.ROOT));
+  }
+
+  /** Returns {@code value} as the double its decimal form names, so 0.95f records 0.95. */
+  private static double exactDouble(float value) {
+    return Double.parseDouble(Float.toString(value));
+  }
+
+  /**
+   * Returns the {@code gen_ai.system} for {@code model}, after Python ADK: a Gemini model reports
+   * the backend the environment selects, a Claude model {@code anthropic}, a {@code
+   * <provider>/<model>} id its provider, and anything else the Gemini backend.
+   */
+  static String genAiSystemName(String model) {
+    return genAiSystemName(model, geminiSystemName(System::getenv));
+  }
+
+  /**
+   * Returns the {@code gen_ai.system} for {@code model} when the Gemini backend is {@code gemini}.
+   */
+  static String genAiSystemName(String model, String gemini) {
+    String name = extractModelName(model);
+    if (name.startsWith("gemini-")) {
+      return gemini;
+    }
+    if (CLAUDE_MODEL.matcher(name).find()) {
+      return "anthropic";
+    }
+    int slash = name.indexOf('/');
+    String provider = slash < 0 ? "" : name.substring(0, slash).toLowerCase(Locale.ROOT);
+    if (!provider.isEmpty() && !RESOURCE_COLLECTION_SEGMENTS.contains(provider)) {
+      return provider;
+    }
+    return gemini;
+  }
+
+  /** Returns the bare model name in {@code model}, as Python ADK's {@code extract_model_name}. */
+  private static String extractModelName(String model) {
+    for (Pattern path : MODEL_PATHS) {
+      Matcher matcher = path.matcher(model);
+      if (matcher.matches()) {
+        return matcher.group(1);
+      }
+    }
+    if (model.startsWith("models/")) {
+      return model.substring("models/".length());
+    }
+    if (model.startsWith("projects/")) {
+      return model;
+    }
+    String last = model.substring(model.lastIndexOf('/') + 1);
+    return last.startsWith("gemini-") ? last : model;
+  }
+
+  /**
+   * Returns {@code vertex_ai} when {@code env} selects the GenAI SDK's enterprise mode, else {@code
+   * gemini}.
+   */
+  static String geminiSystemName(Function<String, @Nullable String> env) {
+    String enterprise = env.apply("GOOGLE_GENAI_USE_ENTERPRISE");
+    String flag = enterprise != null ? enterprise : env.apply("GOOGLE_GENAI_USE_VERTEXAI");
+    return flag != null && (flag.equalsIgnoreCase("true") || flag.equals("1"))
+        ? "vertex_ai"
+        : "gemini";
   }
 
   /**
@@ -510,9 +799,21 @@ public class Tracing {
     private Context explicitParentContext;
     private final List<Consumer<Span>> spanConfigurers = new ArrayList<>();
     private BiConsumer<Span, T> onSuccessConsumer;
+    private @Nullable BiConsumer<Span, Throwable> onErrorConsumer;
 
     private TracerProvider(String spanName) {
       this.spanName = spanName;
+    }
+
+    /**
+     * Records an error the traced stream ends with on its span, with {@code consumer}. For internal
+     * ADK use only.
+     */
+    @Experimental
+    @CanIgnoreReturnValue
+    public TracerProvider<T> onError(BiConsumer<Span, Throwable> consumer) {
+      this.onErrorConsumer = consumer;
+      return this;
     }
 
     /** Configures the span created by this transformer. */
@@ -569,16 +870,18 @@ public class Tracing {
      */
     @Override
     public Publisher<T> apply(Flowable<T> upstream) {
-      return Flowable.defer(
-          () -> {
-            TracingLifecycle lifecycle = new TracingLifecycle();
-            lifecycle.start();
-            Flowable<T> pipeline = upstream.compose(withContext(lifecycle.spanContext));
-            if (onSuccessConsumer != null) {
-              pipeline = pipeline.doOnNext(t -> onSuccessConsumer.accept(lifecycle.span, t));
-            }
-            return pipeline.doFinally(lifecycle::end);
-          });
+      return Flowable.defer(() -> {
+        TracingLifecycle lifecycle = new TracingLifecycle();
+        lifecycle.start();
+        Flowable<T> pipeline = upstream.compose(withContext(lifecycle.spanContext));
+        if (onSuccessConsumer != null) {
+          pipeline = pipeline.doOnNext(t -> onSuccessConsumer.accept(lifecycle.span, t));
+        }
+        if (onErrorConsumer != null) {
+          pipeline = pipeline.doOnError(e -> onErrorConsumer.accept(lifecycle.span, e));
+        }
+        return pipeline.doFinally(lifecycle::end);
+      });
     }
 
     /**
@@ -589,16 +892,18 @@ public class Tracing {
      */
     @Override
     public SingleSource<T> apply(Single<T> upstream) {
-      return Single.defer(
-          () -> {
-            TracingLifecycle lifecycle = new TracingLifecycle();
-            lifecycle.start();
-            Single<T> pipeline = upstream.compose(withContext(lifecycle.spanContext));
-            if (onSuccessConsumer != null) {
-              pipeline = pipeline.doOnSuccess(t -> onSuccessConsumer.accept(lifecycle.span, t));
-            }
-            return pipeline.doFinally(lifecycle::end);
-          });
+      return Single.defer(() -> {
+        TracingLifecycle lifecycle = new TracingLifecycle();
+        lifecycle.start();
+        Single<T> pipeline = upstream.compose(withContext(lifecycle.spanContext));
+        if (onSuccessConsumer != null) {
+          pipeline = pipeline.doOnSuccess(t -> onSuccessConsumer.accept(lifecycle.span, t));
+        }
+        if (onErrorConsumer != null) {
+          pipeline = pipeline.doOnError(e -> onErrorConsumer.accept(lifecycle.span, e));
+        }
+        return pipeline.doFinally(lifecycle::end);
+      });
     }
 
     /**
@@ -609,16 +914,18 @@ public class Tracing {
      */
     @Override
     public MaybeSource<T> apply(Maybe<T> upstream) {
-      return Maybe.defer(
-          () -> {
-            TracingLifecycle lifecycle = new TracingLifecycle();
-            lifecycle.start();
-            Maybe<T> pipeline = upstream.compose(withContext(lifecycle.spanContext));
-            if (onSuccessConsumer != null) {
-              pipeline = pipeline.doOnSuccess(t -> onSuccessConsumer.accept(lifecycle.span, t));
-            }
-            return pipeline.doFinally(lifecycle::end);
-          });
+      return Maybe.defer(() -> {
+        TracingLifecycle lifecycle = new TracingLifecycle();
+        lifecycle.start();
+        Maybe<T> pipeline = upstream.compose(withContext(lifecycle.spanContext));
+        if (onSuccessConsumer != null) {
+          pipeline = pipeline.doOnSuccess(t -> onSuccessConsumer.accept(lifecycle.span, t));
+        }
+        if (onErrorConsumer != null) {
+          pipeline = pipeline.doOnError(e -> onErrorConsumer.accept(lifecycle.span, e));
+        }
+        return pipeline.doFinally(lifecycle::end);
+      });
     }
 
     /**
@@ -629,12 +936,15 @@ public class Tracing {
      */
     @Override
     public CompletableSource apply(Completable upstream) {
-      return Completable.defer(
-          () -> {
-            TracingLifecycle lifecycle = new TracingLifecycle();
-            lifecycle.start();
-            return upstream.compose(withContext(lifecycle.spanContext)).doFinally(lifecycle::end);
-          });
+      return Completable.defer(() -> {
+        TracingLifecycle lifecycle = new TracingLifecycle();
+        lifecycle.start();
+        Completable pipeline = upstream.compose(withContext(lifecycle.spanContext));
+        if (onErrorConsumer != null) {
+          pipeline = pipeline.doOnError(e -> onErrorConsumer.accept(lifecycle.span, e));
+        }
+        return pipeline.doFinally(lifecycle::end);
+      });
     }
   }
 

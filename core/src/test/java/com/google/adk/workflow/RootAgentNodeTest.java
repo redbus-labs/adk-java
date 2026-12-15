@@ -38,7 +38,9 @@ import com.google.adk.agents.SequentialAgent;
 import com.google.adk.apps.App;
 import com.google.adk.apps.ResumabilityConfig;
 import com.google.adk.events.Event;
+import com.google.adk.events.EventActions;
 import com.google.adk.models.LlmResponse;
+import com.google.adk.runner.InMemoryRunner;
 import com.google.adk.runner.Runner;
 import com.google.adk.sessions.Session;
 import com.google.adk.testing.TestLlm;
@@ -65,6 +67,22 @@ import org.junit.runners.JUnit4;
 public final class RootAgentNodeTest {
 
   @Test
+  public void standaloneRootNodeAgentWithoutAMode_runsAsAChatAgent() {
+    TestLlm model =
+        TestLlm.create(createTextLlmResponse("Which city?"), createTextLlmResponse("Paris."));
+    LlmAgent assistant = LlmAgent.builder().name("assistant").model(model).build();
+    WorkflowSession session = new WorkflowSession(assistant);
+
+    session.advance(userText("Plan a trip"));
+    session.advance(userText("Paris"));
+
+    // Without sub-agents it would default to single-turn, but the app's root node is a chat agent.
+    assertThat(texts(model.getLastRequest().contents()))
+        .containsExactly("Plan a trip", "Which city?", "Paris")
+        .inOrder();
+  }
+
+  @Test
   public void rootNodeAgentWithoutModes_runsOnTheNodePathAsAChatAgent() {
     TestLlm model =
         TestLlm.create(createTextLlmResponse("Which city?"), createTextLlmResponse("Paris."));
@@ -87,18 +105,30 @@ public final class RootAgentNodeTest {
   }
 
   @Test
-  public void rootAgentAppWithAChatMode_staysOnTheClassicFlow() {
-    LlmAgent desk =
-        LlmAgent.builder()
-            .name("desk")
-            .model(TestLlm.create(createTextLlmResponse("Desk here.")))
+  public void rootAgentAppWithAModeAnywhereInItsTree_isRejectedWhenTheRunnerIsBuilt() {
+    LlmAgent chatRoot = chatRoot(TestLlm.create("ok"));
+    LlmAgent taskRoot =
+        LlmAgent.builder().name("root").model(TestLlm.create("ok")).mode(AgentMode.TASK).build();
+    LlmAgent deep = task("deep", TestLlm.create("ok"));
+    SequentialAgent seq =
+        SequentialAgent.builder()
+            .name("seq")
+            .subAgents(
+                LlmAgent.builder().name("step").model(TestLlm.create("ok")).subAgents(deep).build())
             .build();
-    LlmAgent coordinator = chatRoot(TestLlm.create(transferTo("desk")), desk);
 
-    ImmutableList<Event> events = runAsRootAgent(coordinator, go());
-
-    assertThat(lastText(events)).isEqualTo("Desk here.");
-    assertThat(ImmutableSet.copyOf(pathsOf(events))).containsExactly("");
+    // A classic root keeps the classic flow, so no agent in its tree may set a mode.
+    ImmutableMap.of(chatRoot, "[coordinator]", taskRoot, "[root]", seq, "[deep]")
+        .forEach((root, names) -> {
+          IllegalArgumentException error =
+              assertThrows(
+                  IllegalArgumentException.class,
+                  () ->
+                      Runner.builder()
+                          .app(App.builder().name("app").rootAgent(root).build())
+                          .build());
+          assertThat(error).hasMessageThat().contains("Agents " + names + " set a mode");
+        });
   }
 
   @Test
@@ -407,6 +437,119 @@ public final class RootAgentNodeTest {
     assertThat(errorEvent.author()).isEqualTo("assistant");
     assertThat(pathOf(errorEvent)).isEqualTo("assistant@1");
     assertThat(errorEvent.errorMessage()).hasValue("model boom");
+  }
+
+  @Test
+  public void transferToAnAgentThatIsNoTransferTarget_leavesTheNextTurnWithItsAuthor() {
+    TestLlm rootModel = TestLlm.create(createTextLlmResponse("Root again."));
+    TestLlm bookerModel = TestLlm.create(createTextLlmResponse("Booked."));
+    LlmAgent coordinator = chatRoot(rootModel, task("booker", bookerModel));
+    WorkflowSession session = new WorkflowSession(coordinator, /* resumable= */ false);
+    // A task agent runs as a tool, so workflows reject a transfer to it even if recorded.
+    session.store(
+        Event.builder()
+            .id(Event.generateEventId())
+            .invocationId("inv1")
+            .author("coordinator")
+            .actions(EventActions.builder().transferToAgent("booker").build())
+            .build());
+
+    ImmutableList<Event> next = session.turn(userText("Again"));
+
+    assertThat(lastText(next)).isEqualTo("Root again.");
+    assertThat(bookerModel.getRequests()).isEmpty();
+  }
+
+  @Test
+  public void transferTargetThatCannotTransferBack_doesNotOwnTheNextTurn() {
+    AtomicInteger helperCalls = new AtomicInteger();
+    LlmAgent helper =
+        LlmAgent.builder()
+            .name("helper")
+            .model(
+                new TestLlm(() ->
+                    helperCalls.incrementAndGet() == 1
+                        ? Flowable.error(new IllegalStateException("model boom"))
+                        : Flowable.just(createTextLlmResponse("Helper here."))))
+            .disallowTransferToParent(true)
+            .build();
+    TestLlm rootModel =
+        TestLlm.create(transferTo("helper"), createTextLlmResponse("Root fallback."));
+    LlmAgent coordinator =
+        LlmAgent.builder().name("coordinator").model(rootModel).subAgents(helper).build();
+    WorkflowSession session = new WorkflowSession(coordinator, /* resumable= */ false);
+    var unused = session.failingTurn(userText("Hello"));
+
+    ImmutableList<Event> second = session.turn(userText("Again"));
+
+    // As with routing by author, a later turn goes only to an agent that can hand back.
+    assertThat(lastText(second)).isEqualTo("Root fallback.");
+    assertThat(helperCalls.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void transferTargetFailingBeforeItsFirstEvent_ownsTheNextTurn() {
+    TestLlm rootModel =
+        TestLlm.create(transferTo("helper"), createTextLlmResponse("Root fallback."));
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .model(rootModel)
+            .subAgents(failingOnceThenReplying("helper", "Helper here."))
+            .build();
+    WorkflowSession session = new WorkflowSession(coordinator, /* resumable= */ false);
+    Throwable error = session.failingTurn(userText("Hello")).error();
+
+    ImmutableList<Event> second = session.turn(userText("Again"));
+
+    assertThat(error).hasMessageThat().isEqualTo("model boom");
+    // The helper's error event carries the root's name, but the turn goes to the helper.
+    assertThat(lastText(second)).isEqualTo("Helper here.");
+    assertThat(rootModel.getRequests()).hasSize(1);
+  }
+
+  @Test
+  public void transferTargetFailingBeforeItsFirstEvent_ownsTheNextTurnInAResumableApp() {
+    TestLlm rootModel =
+        TestLlm.create(transferTo("helper"), createTextLlmResponse("Root fallback."));
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .model(rootModel)
+            .subAgents(failingOnceThenReplying("helper", "Helper here."))
+            .build();
+    WorkflowSession session = new WorkflowSession(coordinator);
+    var unused = session.failingTurn(userText("Hello"));
+
+    ImmutableList<Event> second = session.turn(userText("Again"));
+
+    assertThat(lastText(second)).isEqualTo("Helper here.");
+    assertThat(rootModel.getRequests()).hasSize(1);
+  }
+
+  @Test
+  public void transferTargetFailingBeforeItsFirstEvent_classicFlowRoutesTheNextTurnByAuthor() {
+    TestLlm rootModel =
+        TestLlm.create(transferTo("helper"), createTextLlmResponse("Root fallback."));
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .model(rootModel)
+            .subAgents(failingOnceThenReplying("helper", "Helper here."))
+            .build();
+    Runner runner =
+        Runner.builder().app(App.builder().name("app").rootAgent(coordinator).build()).build();
+    Session session = runner.sessionService().createSession("app", "user").blockingGet();
+    assertThrows(
+        IllegalStateException.class,
+        () -> runner.runAsync("user", session.id(), userText("Hello")).toList().blockingGet());
+
+    ImmutableList<Event> second =
+        ImmutableList.copyOf(
+            runner.runAsync("user", session.id(), userText("Again")).toList().blockingGet());
+
+    // Apps built with rootAgent(agent) keep the classic flow, routing by latest author.
+    assertThat(lastText(second)).isEqualTo("Root fallback.");
   }
 
   @Test
@@ -1100,6 +1243,24 @@ public final class RootAgentNodeTest {
     assertAnswerToATaskResumesThroughItsDelegator(/* resumable= */ false);
   }
 
+  @Test
+  public void transferToAnUnknownAgentFromARootNodeWithoutAMode_failsTheRun() {
+    LlmAgent root =
+        LlmAgent.builder()
+            .name("root")
+            .model(TestLlm.create("handing off"))
+            .afterModelCallback((callbackContext, response) -> {
+              callbackContext.eventActions().setTransferToAgent("nobody");
+              return Maybe.empty();
+            })
+            .build();
+
+    Throwable error = new WorkflowSession(root).failingTurn(userText("hi")).error();
+
+    // The root node runs as a chat agent, so the workflow checks its handoff.
+    assertThat(error).isInstanceOf(WorkflowDataException.class);
+  }
+
   private static void assertAnswerToATaskResumesThroughItsDelegator(boolean resumable) {
     LlmAgent worker =
         LlmAgent.builder()
@@ -1350,26 +1511,55 @@ public final class RootAgentNodeTest {
   }
 
   @Test
-  public void rootAgentAppWithATaskRoot_staysOnTheClassicFlow() {
-    LlmAgent root =
-        LlmAgent.builder().name("root").model(TestLlm.create("ok")).mode(AgentMode.TASK).build();
-
-    ImmutableList<Event> events = runAsRootAgent(root, go());
-
-    assertThat(lastText(events)).isEqualTo("ok");
-    assertThat(ImmutableSet.copyOf(pathsOf(events))).containsExactly("");
-  }
-
-  @Test
-  public void modeBelowARootThatIsNotAnLlmAgent_staysOnTheClassicFlow() {
+  public void modeBelowARootNodeThatIsNotAnLlmAgent_isRejectedWhenTheRunnerIsBuilt() {
     LlmAgent chat =
         LlmAgent.builder().name("a").model(TestLlm.create("ok")).mode(AgentMode.CHAT).build();
     SequentialAgent pipeline = SequentialAgent.builder().name("pipeline").subAgents(chat).build();
 
-    ImmutableList<Event> events = new WorkflowSession(pipeline).turn(go());
+    // The sequence runs on the classic flow, so, as with a classic root, its tree can't set a mode.
+    IllegalArgumentException error =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                Runner.builder().app(App.builder().name("app").rootNode(pipeline).build()).build());
 
-    assertThat(lastText(events)).isEqualTo("ok");
+    assertThat(error).hasMessageThat().contains("Agents [a] set a mode");
+  }
+
+  @Test
+  public void rootAgentAppWithoutModes_staysOnTheClassicFlow() {
+    LlmAgent desk =
+        LlmAgent.builder()
+            .name("desk")
+            .model(TestLlm.create(createTextLlmResponse("Desk here.")))
+            .build();
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .model(TestLlm.create(transferTo("desk")))
+            .subAgents(desk)
+            .build();
+
+    ImmutableList<Event> events = runAsRootAgent(coordinator, go());
+
+    // In a workflow the agent would be a chat node, but a classic root runs as before.
+    assertThat(lastText(events)).isEqualTo("Desk here.");
     assertThat(ImmutableSet.copyOf(pathsOf(events))).containsExactly("");
+  }
+
+  @Test
+  public void inMemoryRunnerForATreeWithAMode_isRejected() {
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .model(TestLlm.create("ok"))
+            .subAgents(task("step", TestLlm.create("ok")), task("deep", TestLlm.create("ok")))
+            .build();
+
+    IllegalArgumentException error =
+        assertThrows(IllegalArgumentException.class, () -> new InMemoryRunner(coordinator));
+
+    assertThat(error).hasMessageThat().contains("Agents [step, deep] set a mode");
   }
 
   @Test
@@ -1488,6 +1678,19 @@ public final class RootAgentNodeTest {
     Session session = runner.sessionService().createSession("app", "user").blockingGet();
     return ImmutableList.copyOf(
         runner.runAsync("user", session.id(), message).toList().blockingGet());
+  }
+
+  /** Returns an agent whose first model call fails and whose later calls reply {@code reply}. */
+  private static LlmAgent failingOnceThenReplying(String name, String reply) {
+    AtomicInteger calls = new AtomicInteger();
+    return LlmAgent.builder()
+        .name(name)
+        .model(
+            new TestLlm(() ->
+                calls.incrementAndGet() == 1
+                    ? Flowable.error(new IllegalStateException("model boom"))
+                    : Flowable.just(createTextLlmResponse(reply))))
+        .build();
   }
 
   private static LlmAgent task(String name, TestLlm model) {

@@ -18,6 +18,7 @@ package com.google.adk.models;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 
+import com.google.adk.annotations.Experimental;
 import com.google.common.base.Ascii;
 import com.google.common.base.CharMatcher;
 import com.google.common.base.Splitter;
@@ -39,7 +40,8 @@ import org.jspecify.annotations.Nullable;
  * Decides which file URIs from a caller or a remote agent may reach the model.
  *
  * <p>A model backend fetches a file URI with the agent's own credentials, so a URI chosen by a
- * caller or a remote agent can read anything the agent can. {@link #denyAll()} admits none.
+ * caller or a remote agent can read anything the agent can. {@link #denyAll()} admits none but
+ * references to the session's own artifacts.
  */
 public final class FileUriPolicy {
 
@@ -49,7 +51,12 @@ public final class FileUriPolicy {
     PLACEHOLDER,
     /** Remove the part. */
     DROP,
-    /** Fail with {@link DisallowedFileUriException}. */
+    /**
+     * Fail a caller's new message with {@link DisallowedFileUriException} before it is stored.
+     * Under {@link Builder#checkAllContent()}, a disallowed URI elsewhere in a model request, such
+     * as one in the session's history, becomes a placeholder instead, so it cannot fail every later
+     * model call.
+     */
     REJECT
   }
 
@@ -120,8 +127,8 @@ public final class FileUriPolicy {
     }
   }
 
-  // The schemes model backends fetch; allowAll() admits no others.
-  private static final ImmutableSet<String> ALLOW_ALL_SCHEMES =
+  // The schemes model backends fetch; allowStandardUris() admits no others.
+  private static final ImmutableSet<String> STANDARD_SCHEMES =
       ImmutableSet.of("gs", "http", "https");
   // Never fetched for a model, whichever policy is set.
   private static final ImmutableSet<String> DENIED_SCHEMES =
@@ -163,51 +170,93 @@ public final class FileUriPolicy {
   private static final String USER_NAMESPACE = "user";
   private static final String USER_FILENAME_PREFIX = "user:";
 
+  private static final int MAX_PLACEHOLDER_VALUE_LENGTH = 128;
+  private static final ImmutableSet<String> LOGGED_URI_SCHEMES =
+      ImmutableSet.of("gs", "https", "http", "file", "data", "ftp", "s3");
+
   private static final FileUriPolicy DENY_ALL =
       new FileUriPolicy(
-          false, ImmutableList.of(), ImmutableSet.of(), null, DisallowedAction.PLACEHOLDER);
-  private static final FileUriPolicy ALLOW_ALL =
+          false,
+          ImmutableList.of(),
+          ImmutableSet.of(),
+          ImmutableSet.of(),
+          null,
+          DisallowedAction.PLACEHOLDER,
+          false);
+  private static final FileUriPolicy ALLOW_STANDARD =
       new FileUriPolicy(
-          true, ImmutableList.of(), ImmutableSet.of(), null, DisallowedAction.PLACEHOLDER);
+          true,
+          ImmutableList.of(),
+          ImmutableSet.of(),
+          ImmutableSet.of(),
+          null,
+          DisallowedAction.PLACEHOLDER,
+          false);
+  // ADK's own artifact references, which only the session-scoped check may admit.
+  private static final String ARTIFACT_SCHEME = "artifact";
+  // A scheme name: a letter, then letters, digits, "+", "-" or ".".
+  private static final Pattern SCHEME = Pattern.compile("[a-z][a-z0-9+.-]*");
 
-  private final boolean allowAll;
+  private final boolean allowStandard;
   private final ImmutableList<URI> allowedPrefixes;
   private final ImmutableSet<String> ownArtifactBuckets;
+  private final ImmutableSet<String> trustedSchemes;
   private final @Nullable Predicate<FileUriContext> predicate;
   private final DisallowedAction onDisallowed;
+  private final boolean checkAllContent;
   // Set by forSession: the session every file reference this policy sees arrived in.
   private final @Nullable FileUriContext boundSession;
 
   private FileUriPolicy(
-      boolean allowAll,
+      boolean allowStandard,
       ImmutableList<URI> allowedPrefixes,
       ImmutableSet<String> ownArtifactBuckets,
+      ImmutableSet<String> trustedSchemes,
       @Nullable Predicate<FileUriContext> predicate,
-      DisallowedAction onDisallowed) {
-    this(allowAll, allowedPrefixes, ownArtifactBuckets, predicate, onDisallowed, null);
+      DisallowedAction onDisallowed,
+      boolean checkAllContent) {
+    this(
+        allowStandard,
+        allowedPrefixes,
+        ownArtifactBuckets,
+        trustedSchemes,
+        predicate,
+        onDisallowed,
+        checkAllContent,
+        null);
   }
 
   private FileUriPolicy(
-      boolean allowAll,
+      boolean allowStandard,
       ImmutableList<URI> allowedPrefixes,
       ImmutableSet<String> ownArtifactBuckets,
+      ImmutableSet<String> trustedSchemes,
       @Nullable Predicate<FileUriContext> predicate,
       DisallowedAction onDisallowed,
+      boolean checkAllContent,
       @Nullable FileUriContext boundSession) {
-    this.allowAll = allowAll;
+    this.allowStandard = allowStandard;
     this.allowedPrefixes = allowedPrefixes;
     this.ownArtifactBuckets = ownArtifactBuckets;
+    this.trustedSchemes = trustedSchemes;
     this.predicate = predicate;
     this.onDisallowed = onDisallowed;
+    this.checkAllContent = checkAllContent;
     this.boundSession = boundSession;
   }
 
-  /** The policy ADK applies when none is configured: {@link #denyAll()}. */
+  /**
+   * The policy ADK applies when none is configured: {@link #denyAll()}, which, like every policy,
+   * still admits references to the session's own artifacts once bound to the session.
+   */
   public static FileUriPolicy defaultPolicy() {
     return DENY_ALL;
   }
 
-  /** Admits no file URI and replaces each one with a placeholder. */
+  /**
+   * Admits no file URI but the session's own {@code artifact://} references, once bound to the
+   * session, and replaces each other one with a placeholder.
+   */
   public static FileUriPolicy denyAll() {
     return DENY_ALL;
   }
@@ -219,8 +268,8 @@ public final class FileUriPolicy {
    *
    * <p>Use this only when every caller and remote agent is trusted with the agent's access.
    */
-  public static FileUriPolicy allowAll() {
-    return ALLOW_ALL;
+  public static FileUriPolicy allowStandardUris() {
+    return ALLOW_STANDARD;
   }
 
   /** Admits file URIs under any of {@code prefixes}; see {@link Builder#allowPrefix(String)}. */
@@ -250,7 +299,7 @@ public final class FileUriPolicy {
    * Whether the file reference in {@code context} may be passed to the model.
    *
    * <p>A Gemini Files API name such as {@code files/abc-123} has no scheme or authority, so only
-   * {@link #allowAll()} or a predicate can admit it.
+   * {@link #allowStandardUris()} or a predicate can admit it.
    */
   public boolean isAllowed(FileUriContext context) {
     if (boundSession != null && context.sessionId() == null) {
@@ -258,16 +307,22 @@ public final class FileUriPolicy {
           context.withSession(
               boundSession.appName(), boundSession.userId(), boundSession.sessionId());
     }
+    if (isOwnArtifactReference(context)) {
+      return true;
+    }
     if (FILES_API_NAME.matcher(context.uri()).matches()) {
-      return allowAll || (predicate != null && predicate.test(context));
+      return allowStandard || (predicate != null && predicate.test(context));
+    }
+    if (!trustedSchemes.isEmpty() && isTrustedSchemeUri(context.uri())) {
+      return true;
     }
     Optional<URI> parsed = parseSafe(context.uri());
     if (parsed.isEmpty()) {
       return false;
     }
     URI uri = parsed.get();
-    if (allowAll) {
-      return ALLOW_ALL_SCHEMES.contains(Ascii.toLowerCase(uri.getScheme()));
+    if (allowStandard) {
+      return STANDARD_SCHEMES.contains(Ascii.toLowerCase(uri.getScheme()));
     }
     for (URI prefix : allowedPrefixes) {
       if (isUnder(uri, prefix)) {
@@ -282,25 +337,167 @@ public final class FileUriPolicy {
     return onDisallowed;
   }
 
+  /**
+   * Whether ADK also checks every model request, history included, or only a caller's new message;
+   * see {@link Builder#checkAllContent()}.
+   */
+  @Experimental
+  public boolean checksAllContent() {
+    return checkAllContent;
+  }
+
+  /**
+   * Returns the placeholder text that stands for a file part a policy does not admit, given the
+   * part's caller-chosen name and MIME type, kept on one line and inside their quotes. For use by
+   * ADK's converters and flows.
+   *
+   * @param label what the part was, such as {@code "File reference"}
+   */
+  @Experimental
+  public static String placeholderText(
+      String label, @Nullable String name, @Nullable String mimeType) {
+    checkNotNull(label, "label");
+    return String.format(
+        "[%s not loaded: name=\"%s\", mime=\"%s\"]",
+        label, sanitizeForPlaceholder(name), sanitizeForPlaceholder(mimeType));
+  }
+
+  /** Names a URI's scheme for logs, without echoing caller-chosen text. For use by ADK. */
+  @Experimental
+  public static String loggableScheme(@Nullable String uri) {
+    if (uri == null) {
+      return "none";
+    }
+    String lowerUri = Ascii.toLowerCase(uri);
+    return LOGGED_URI_SCHEMES.stream()
+        .filter(scheme -> lowerUri.startsWith(scheme + ":"))
+        .findFirst()
+        .orElse("other");
+  }
+
+  private static String sanitizeForPlaceholder(@Nullable String value) {
+    if (value == null) {
+      return "";
+    }
+    String cleaned =
+        value
+            .codePoints()
+            .map(c -> Character.isISOControl(c) || c == '\u2028' || c == '\u2029' ? ' ' : c)
+            .filter(c -> c != '"' && c != '\\')
+            .collect(StringBuilder::new, StringBuilder::appendCodePoint, StringBuilder::append)
+            .toString()
+            .trim();
+    // Counted in code points, so the cut never splits a surrogate pair.
+    return cleaned
+        .codePoints()
+        .limit(MAX_PLACEHOLDER_VALUE_LENGTH)
+        .collect(StringBuilder::new, StringBuilder::appendCodePoint, StringBuilder::append)
+        .toString();
+  }
+
   /** Whether this policy admits a session's own artifacts; see {@link #allowOwnArtifacts}. */
   public boolean allowsOwnArtifacts() {
     return !ownArtifactBuckets.isEmpty();
   }
 
   /**
+   * Returns this policy replacing each URI it does not admit with a placeholder, whatever its own
+   * action. For use by ADK, which rejects only a caller's new message.
+   */
+  @Experimental
+  public FileUriPolicy withPlaceholders() {
+    return onDisallowed == DisallowedAction.PLACEHOLDER
+        ? this
+        : new FileUriPolicy(
+            allowStandard,
+            allowedPrefixes,
+            ownArtifactBuckets,
+            trustedSchemes,
+            predicate,
+            DisallowedAction.PLACEHOLDER,
+            checkAllContent,
+            boundSession);
+  }
+
+  /**
+   * Returns this policy also admitting the session's own artifacts in {@code bucket}; see {@link
+   * Builder#allowOwnArtifacts(String)}.
+   *
+   * @throws IllegalArgumentException if {@code bucket} is not a valid lowercase bucket name
+   */
+  @Experimental
+  public FileUriPolicy withOwnArtifacts(String bucket) {
+    checkArgument(
+        bucket != null && GCS_BUCKET.matcher(bucket).matches(),
+        "Artifact bucket must be a GCS bucket name, without gs:// or a path");
+    if (ownArtifactBuckets.contains(bucket)) {
+      return this;
+    }
+    return new FileUriPolicy(
+        allowStandard,
+        allowedPrefixes,
+        ImmutableSet.<String>builder().addAll(ownArtifactBuckets).add(bucket).build(),
+        trustedSchemes,
+        predicate,
+        onDisallowed,
+        checkAllContent,
+        boundSession);
+  }
+
+  /**
    * Returns this policy applied to file references that arrived in the given ADK session, for code
-   * that takes a policy but not a session. Only a policy that knows the session can admit URIs
-   * through {@link Builder#allowOwnArtifacts(String)}. Calling this on a policy that is already
-   * bound replaces the session, and a context that names its own session keeps it.
+   * that takes a policy but not a session. Only a policy that knows the session can admit its own
+   * artifacts: the GCS ones of {@link Builder#allowOwnArtifacts(String)} and the session's {@code
+   * artifact://} references. Calling this on a policy that is already bound replaces the session,
+   * and a context that names its own session keeps it.
    */
   public FileUriPolicy forSession(String appName, String userId, String sessionId) {
     return new FileUriPolicy(
-        allowAll,
+        allowStandard,
         allowedPrefixes,
         ownArtifactBuckets,
+        trustedSchemes,
         predicate,
         onDisallowed,
+        checkAllContent,
         FileUriContext.of("", null, null).withSession(appName, userId, sessionId));
+  }
+
+  /**
+   * Whether {@code raw} is {@code scheme://host/path} or {@code scheme:///path} for one of {@link
+   * #trustedSchemes}, and passes the checks that hold whatever the scheme: a safe host if it names
+   * one, or else a path that cannot be read as naming another host; no query or fragment, which a
+   * storage backend may read as part of the path; and no path that climbs out of its directory.
+   */
+  private boolean isTrustedSchemeUri(String raw) {
+    int colon = raw.indexOf(':');
+    if (colon <= 0 || !raw.startsWith("://", colon)) {
+      return false;
+    }
+    URI uri;
+    try {
+      uri = new URI(encodeIllegalPathChars(raw));
+    } catch (URISyntaxException e) {
+      return false;
+    }
+    String scheme = uri.getScheme();
+    if (scheme == null
+        || uri.isOpaque()
+        || !trustedSchemes.contains(Ascii.toLowerCase(scheme))
+        || uri.getRawQuery() != null
+        || uri.getRawFragment() != null) {
+      return false;
+    }
+    String authority = uri.getRawAuthority();
+    String rawPath = uri.getRawPath();
+    if (authority == null) {
+      if (rawPath == null || !rawPath.startsWith("/") || rawPath.startsWith("//")) {
+        return false;
+      }
+    } else if (isDeniedAuthority(Ascii.toLowerCase(scheme), authority)) {
+      return false;
+    }
+    return !isDeniedPath(Ascii.toLowerCase(scheme), uri);
   }
 
   private static boolean isUnder(URI uri, URI prefix) {
@@ -341,6 +538,77 @@ public final class FileUriPolicy {
     return segments.get(1).equals(context.sessionId())
         || (segments.get(1).equals(USER_NAMESPACE)
             && segments.get(2).startsWith(USER_FILENAME_PREFIX));
+  }
+
+  /**
+   * Whether {@code context} is an ADK {@code artifact://} reference to an artifact of the session
+   * it arrived in: {@code artifact://apps/{app}/users/{userId}/sessions/{sessionId}/artifacts/
+   * {filename}/versions/{version}}. A model cannot fetch such a reference, and code that resolves
+   * it reads only that session's artifacts, so every policy admits it once bound to the session.
+   * User-scoped references, which other sessions of the user share, are not admitted this way.
+   */
+  private static boolean isOwnArtifactReference(FileUriContext context) {
+    String appName = context.appName();
+    String userId = context.userId();
+    String sessionId = context.sessionId();
+    // A session named like the user namespace would read the user-scoped store.
+    if (!isPlainSegment(appName)
+        || !isPlainSegment(userId)
+        || !isPlainSegment(sessionId)
+        || sessionId.equals(USER_NAMESPACE)) {
+      return false;
+    }
+    String prefix =
+        "artifact://apps/"
+            + appName
+            + "/users/"
+            + userId
+            + "/sessions/"
+            + sessionId
+            + "/artifacts/";
+    String uri = context.uri();
+    if (!uri.startsWith(prefix)) {
+      return false;
+    }
+    String rest = uri.substring(prefix.length());
+    int versions = rest.lastIndexOf("/versions/");
+    if (versions <= 0) {
+      return false;
+    }
+    String version = rest.substring(versions + "/versions/".length());
+    if (version.isEmpty() || !version.chars().allMatch(c -> c >= '0' && c <= '9')) {
+      return false;
+    }
+    String filename = rest.substring(0, versions);
+    // A "user:" filename names the user-scoped artifact every session of the user shares.
+    if (filename.startsWith(USER_FILENAME_PREFIX)) {
+      return false;
+    }
+    // The filename may hold "/", as ADK artifact names can, but each part must be plain.
+    return Splitter.on('/').splitToStream(filename).allMatch(FileUriPolicy::isPlainSegment);
+  }
+
+  /**
+   * Whether {@code segment} is one path segment that every resolver reads the same way: non-empty,
+   * not {@code .} or {@code ..}, and free of separators, escapes, query or fragment marks, and
+   * control or line-separator characters.
+   */
+  private static boolean isPlainSegment(@Nullable String segment) {
+    if (Strings.isNullOrEmpty(segment) || segment.equals(".") || segment.equals("..")) {
+      return false;
+    }
+    return segment
+        .codePoints()
+        .noneMatch(c ->
+            c == '/'
+                || c == '\\'
+                || c == '%'
+                || c == '?'
+                || c == '#'
+                || Character.isISOControl(c)
+                || c == '\u0085'
+                || c == '\u2028'
+                || c == '\u2029');
   }
 
   /** Parses {@code raw}, or returns empty when it is malformed or never safe to fetch. */
@@ -467,8 +735,10 @@ public final class FileUriPolicy {
   public static final class Builder {
     private final ImmutableList.Builder<URI> allowedPrefixes = ImmutableList.builder();
     private final ImmutableSet.Builder<String> ownArtifactBuckets = ImmutableSet.builder();
+    private final ImmutableSet.Builder<String> trustedSchemes = ImmutableSet.builder();
     private @Nullable Predicate<FileUriContext> predicate;
     private DisallowedAction onDisallowed = DisallowedAction.PLACEHOLDER;
+    private boolean checkAllContent;
 
     private Builder() {}
 
@@ -520,10 +790,49 @@ public final class FileUriPolicy {
       return this;
     }
 
-    /** Also admits file URIs for which {@code predicate} returns true. */
+    /**
+     * Also admits file URIs for which {@code predicate} returns true. URIs that are never safe to
+     * fetch, such as {@code data:}, {@code file:}, loopback and IP literal URIs, stay denied when
+     * checked; the ones an app adds itself are checked only if the policy {@linkplain
+     * #checkAllContent() checks all content}.
+     */
     @CanIgnoreReturnValue
     public Builder predicate(Predicate<FileUriContext> predicate) {
       this.predicate = checkNotNull(predicate, "predicate");
+      return this;
+    }
+
+    /**
+     * Admits every file URI with one of {@code schemes}, such as {@code blobstore}, in the forms
+     * {@code scheme://host/path} and {@code scheme:///path}; the second has no host, so no prefix
+     * or predicate can admit it. URIs with a query or fragment, paths that climb out of their
+     * directory, and hosts that are never safe stay denied. {@code file}, {@code data}, {@code
+     * javascript}, {@code ftp}, {@code jar}, {@code gs}, {@code http}, {@code https} and ADK's own
+     * {@code artifact} cannot be trusted this way.
+     *
+     * <p>The model fetches these URIs with the agent's credentials, so a caller who can choose one
+     * can read anything the agent can under that scheme. Use this only for URIs the app produces
+     * itself, when no caller or remote agent can put one in a message; otherwise attach the app's
+     * files in a plugin, which ADK does not check by default.
+     *
+     * @throws IllegalArgumentException if a scheme is not a valid lowercase scheme name or is one
+     *     that cannot be trusted this way
+     */
+    @Experimental
+    @CanIgnoreReturnValue
+    public Builder trustUriSchemes(String... schemes) {
+      checkNotNull(schemes, "schemes");
+      for (String scheme : schemes) {
+        checkArgument(
+            scheme != null
+                && SCHEME.matcher(scheme).matches()
+                && !DENIED_SCHEMES.contains(scheme)
+                && !STANDARD_SCHEMES.contains(scheme)
+                && !scheme.equals(ARTIFACT_SCHEME),
+            "Trusted file URI scheme must be a lowercase scheme name other than file, data,"
+                + " javascript, ftp, jar, gs, http, https or artifact");
+      }
+      trustedSchemes.add(schemes);
       return this;
     }
 
@@ -534,9 +843,29 @@ public final class FileUriPolicy {
       return this;
     }
 
+    /**
+     * Also checks every model request, after the before-model callbacks: the session's history and
+     * the URIs the app, its tools and agents add. By default ADK checks only a caller's new
+     * message, before it is stored, and leaves what is already in the session as it was. Set this
+     * to also cover URIs stored earlier, or when the app writes caller data under other authors or
+     * its tools turn a caller's links into file parts; the app must then admit its own URIs too.
+     */
+    @Experimental
+    @CanIgnoreReturnValue
+    public Builder checkAllContent() {
+      this.checkAllContent = true;
+      return this;
+    }
+
     public FileUriPolicy build() {
       return new FileUriPolicy(
-          false, allowedPrefixes.build(), ownArtifactBuckets.build(), predicate, onDisallowed);
+          false,
+          allowedPrefixes.build(),
+          ownArtifactBuckets.build(),
+          trustedSchemes.build(),
+          predicate,
+          onDisallowed,
+          checkAllContent);
     }
   }
 }

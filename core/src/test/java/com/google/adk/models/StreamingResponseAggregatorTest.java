@@ -17,6 +17,7 @@ package com.google.adk.models;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -627,6 +628,69 @@ public final class StreamingResponseAggregatorTest {
   }
 
   @Test
+  public void aggregate_keepingRepeatedModelIds_keepsEveryCall() {
+    StreamingResponseAggregator aggregator = StreamingResponseAggregator.keepingRepeatedModelIds();
+    Part first = functionCallPart(FunctionCall.builder().id("call-1").name("send_email").build());
+    Part repeat = functionCallPart(FunctionCall.builder().id("call-1").name("send_sms").build());
+    process(aggregator, chunk(first), chunk(repeat));
+
+    List<Part> parts = aggregatedParts(aggregator);
+
+    assertThat(parts).containsExactly(first, repeat).inOrder();
+    // Mutable, as with the dedup: callbacks may edit the final's parts.
+    parts.add(Part.fromText("edited"));
+  }
+
+  @Test
+  public void droppedConflictingCalls_otherCallsRepeatingAModelId_countsEach() {
+    Part first =
+        functionCallPart(
+            FunctionCall.builder()
+                .id("call-1")
+                .name("get_weather")
+                .args(ImmutableMap.of("city", "Paris"))
+                .build());
+    Part otherName =
+        functionCallPart(
+            FunctionCall.builder()
+                .id("call-1")
+                .name("get_time")
+                .args(ImmutableMap.of("city", "Paris"))
+                .build());
+    Part otherArgs =
+        functionCallPart(
+            FunctionCall.builder()
+                .id("call-1")
+                .name("get_weather")
+                .args(ImmutableMap.of("city", "Rome"))
+                .build());
+
+    int dropped =
+        StreamingResponseAggregator.droppedConflictingCalls(
+            ImmutableList.of(Part.fromText("Checking."), first, otherName, otherArgs, first));
+
+    assertThat(dropped).isEqualTo(2);
+  }
+
+  @Test
+  public void droppedConflictingCalls_sameCallsOrClientIds_countsNone() {
+    Part withoutArgs = functionCallPart(FunctionCall.builder().id("call-1").name("ping").build());
+    Part withEmptyArgs =
+        functionCallPart(
+            FunctionCall.builder().id("call-1").name("ping").args(ImmutableMap.of()).build());
+    String clientId = FunctionCallIds.generateClientFunctionCallId();
+    Part clientCall = functionCallPart(FunctionCall.builder().id(clientId).name("ping").build());
+    Part otherClientCall =
+        functionCallPart(FunctionCall.builder().id(clientId).name("get_time").build());
+
+    int dropped =
+        StreamingResponseAggregator.droppedConflictingCalls(
+            ImmutableList.of(withoutArgs, withEmptyArgs, clientCall, otherClientCall));
+
+    assertThat(dropped).isEqualTo(0);
+  }
+
+  @Test
   public void aggregate_identicalCallsWithoutModelIds_areKept() {
     StreamingResponseAggregator aggregator = new StreamingResponseAggregator();
     process(
@@ -1081,6 +1145,16 @@ public final class StreamingResponseAggregatorTest {
   }
 
   @Test
+  public void processResponse_null_throwsAndKeepsTheEarlierChunks() {
+    StreamingResponseAggregator aggregator = new StreamingResponseAggregator();
+    process(aggregator, chunk(Part.fromText("Hello")));
+
+    assertThrows(NullPointerException.class, () -> aggregator.processResponse(null));
+
+    assertThat(aggregator.aggregate().get().content().get().text()).isEqualTo("Hello");
+  }
+
+  @Test
   public void aggregate_noContentAndNoFinishReason_returnsFinalWithoutContent() {
     StreamingResponseAggregator aggregator = new StreamingResponseAggregator();
     GenerateContentResponseUsageMetadata usage = usage(5);
@@ -1259,6 +1333,56 @@ public final class StreamingResponseAggregatorTest {
     LlmResponse aggregated = aggregator.aggregate().get();
 
     assertThat(aggregated.groundingMetadata()).hasValue(grounding);
+  }
+
+  @Test
+  public void aggregate_errorChunkWithMessageThenTrailingChunk_keepsTheMessage() {
+    StreamingResponseAggregator aggregator = new StreamingResponseAggregator();
+    process(
+        aggregator,
+        chunk(Part.fromText("Cut sho")).toBuilder()
+            .finishReason(MAX_TOKENS)
+            .errorCode(MAX_TOKENS)
+            .errorMessage("Maximum tokens reached")
+            .build(),
+        trailingUsageChunk(usage(7)));
+
+    LlmResponse aggregated = aggregator.aggregate().get();
+
+    assertThat(aggregated.errorCode()).hasValue(MAX_TOKENS);
+    assertThat(aggregated.errorMessage()).hasValue("Maximum tokens reached");
+  }
+
+  @Test
+  public void aggregate_laterErrorChunkWithoutMessage_dropsTheEarlierMessage() {
+    StreamingResponseAggregator aggregator = new StreamingResponseAggregator();
+    process(
+        aggregator,
+        chunk(Part.fromText("Cut")).toBuilder()
+            .finishReason(MAX_TOKENS)
+            .errorMessage("Maximum tokens reached")
+            .build(),
+        chunk(Part.fromText(" off")).toBuilder().finishReason(MAX_TOKENS).build());
+
+    LlmResponse aggregated = aggregator.aggregate().get();
+
+    assertThat(aggregated.errorCode()).hasValue(MAX_TOKENS);
+    assertThat(aggregated.errorMessage()).isEmpty();
+  }
+
+  @Test
+  public void aggregate_stopChunkWithMessage_hasNoErrorMessage() {
+    StreamingResponseAggregator aggregator = new StreamingResponseAggregator();
+    process(
+        aggregator,
+        chunk(Part.fromText("Done.")).toBuilder()
+            .finishReason(STOP)
+            .errorMessage("Model finished.")
+            .build());
+
+    LlmResponse aggregated = aggregator.aggregate().get();
+
+    assertThat(aggregated.errorMessage()).isEmpty();
   }
 
   @Test

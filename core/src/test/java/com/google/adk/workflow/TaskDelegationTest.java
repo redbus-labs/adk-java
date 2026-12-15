@@ -29,6 +29,7 @@ import static com.google.adk.workflow.WorkflowResumeTesting.answer;
 import static com.google.adk.workflow.WorkflowResumeTesting.approveAndDelegate;
 import static com.google.adk.workflow.WorkflowResumeTesting.approvingCoordinator;
 import static com.google.adk.workflow.WorkflowResumeTesting.asksThenFinishes;
+import static com.google.adk.workflow.WorkflowResumeTesting.callContent;
 import static com.google.adk.workflow.WorkflowResumeTesting.calls;
 import static com.google.adk.workflow.WorkflowResumeTesting.go;
 import static com.google.adk.workflow.WorkflowResumeTesting.pathOf;
@@ -41,6 +42,7 @@ import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.collect.MoreCollectors.onlyElement;
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.truth.Truth.assertWithMessage;
+import static org.junit.Assert.assertThrows;
 
 import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.BaseAgent;
@@ -62,6 +64,7 @@ import com.google.adk.testing.TestUtils.EchoTool;
 import com.google.adk.tools.BaseTool;
 import com.google.adk.tools.BaseToolset;
 import com.google.adk.tools.FunctionTool;
+import com.google.adk.workflow.WorkflowResumeTesting.SlowAppendSessionService;
 import com.google.adk.workflow.WorkflowResumeTesting.WaitingNode;
 import com.google.adk.workflow.WorkflowResumeTesting.WorkflowSession;
 import com.google.common.collect.ImmutableList;
@@ -112,6 +115,84 @@ public final class TaskDelegationTest {
     assertThat(pathOf(workerCall)).isEqualTo("wf@1/coordinator@1/worker@t1");
     assertThat(workerCall.isolationScope()).hasValue("t1");
     assertThat(workerCall.branch()).hasValue("worker@t1");
+  }
+
+  @Test
+  public void chatAgent_withASlowSessionStore_continuesWithItsTasksOutput() {
+    TestLlm model =
+        TestLlm.create(delegate("t1", "worker", "Book."), createTextLlmResponse("Done."));
+    LlmAgent coordinator =
+        chat(model, task("worker", TestLlm.create(finishTask("finish_w", "Booked."))));
+
+    new WorkflowSession(workflow(new Edge(START, coordinator)), new SlowAppendSessionService())
+        .advance(go());
+
+    assertThat(model.getRequests()).hasSize(2);
+    assertThat(responsesIn(model.getLastRequest()))
+        .containsExactly(ImmutableMap.of("result", "Booked."));
+  }
+
+  @Test
+  public void rootChatAgent_withASlowSessionStore_continuesWithItsTasksOutput() {
+    TestLlm model =
+        TestLlm.create(delegate("t1", "worker", "Book."), createTextLlmResponse("Done."));
+    LlmAgent coordinator =
+        chat(model, task("worker", TestLlm.create(finishTask("finish_w", "Booked."))));
+
+    new WorkflowSession(coordinator, new SlowAppendSessionService()).advance(go());
+
+    assertThat(model.getRequests()).hasSize(2);
+    assertThat(responsesIn(model.getLastRequest()))
+        .containsExactly(ImmutableMap.of("result", "Booked."));
+  }
+
+  @Test
+  public void rootTaskAgent_withASlowSessionStore_finishesWithItsSubTasksOutput() {
+    TestLlm plannerModel =
+        TestLlm.create(
+            delegate("t1", "researcher", "Pick a city."), finishTask("p1", "Go to Paris."));
+    LlmAgent planner =
+        LlmAgent.builder()
+            .name("planner")
+            .model(plannerModel)
+            .mode(AgentMode.TASK)
+            .subAgents(task("researcher", TestLlm.create(finishTask("r1", "Paris is best."))))
+            .build();
+
+    new WorkflowSession(planner, new SlowAppendSessionService()).advance(go());
+
+    assertThat(plannerModel.getRequests()).hasSize(2);
+    assertThat(responsesIn(plannerModel.getLastRequest()))
+        .containsExactly(ImmutableMap.of("result", "Paris is best."));
+  }
+
+  @Test
+  public void chatAgentsInParallelBranches_eachContinueWithTheirTasksOutput() {
+    ImmutableList.Builder<TestLlm> models = ImmutableList.builder();
+    ImmutableList.Builder<Edge> edges = ImmutableList.builder();
+    for (int i = 1; i <= 4; i++) {
+      TestLlm model =
+          TestLlm.create(delegate("t" + i, "worker" + i, "Book."), createTextLlmResponse("Done."));
+      models.add(model);
+      edges.add(
+          new Edge(
+              START,
+              LlmAgent.builder()
+                  .name("coordinator" + i)
+                  .model(model)
+                  .mode(AgentMode.CHAT)
+                  .subAgents(
+                      task("worker" + i, TestLlm.create(finishTask("finish_" + i, "Booked."))))
+                  .build()));
+    }
+
+    new WorkflowSession(workflow(edges.build().toArray(new Edge[0]))).advance(go());
+
+    for (TestLlm model : models.build()) {
+      assertThat(model.getRequests()).hasSize(2);
+      assertThat(responsesIn(model.getLastRequest()))
+          .containsExactly(ImmutableMap.of("result", "Booked."));
+    }
   }
 
   @Test
@@ -960,6 +1041,32 @@ public final class TaskDelegationTest {
   }
 
   @Test
+  public void chatAgent_runningAgainWithASlowSessionStore_continuesWithTheAnswerItGave() {
+    TestLlm model = TestLlm.create(createTextLlmResponse("Done."));
+    LlmAgent coordinator =
+        chat(model, task("worker", TestLlm.create(finishTask("finish_w", "Booked."))));
+    Runner runner =
+        Runner.builder()
+            .app(App.builder().name("app").rootNode(workflow(new Edge(START, coordinator))).build())
+            .sessionService(new SlowAppendSessionService())
+            .build();
+    Session session = runner.sessionService().createSession("app", "user").blockingGet();
+    Event delegation =
+        Event.builder()
+            .id(Event.generateEventId())
+            .author("coordinator")
+            .content(callContent("worker", "old"))
+            .build();
+    runner.sessionService().appendEvent(session, delegation).ignoreElement().blockingAwait();
+
+    var unused = runner.runAsync("user", session.id(), go()).toList().blockingGet();
+
+    assertThat(model.getRequests()).hasSize(1);
+    assertThat(responsesIn(model.getLastRequest()))
+        .containsExactly(ImmutableMap.of("result", "Booked."));
+  }
+
+  @Test
   public void taskWithAnInputSchema_getsTheCallsArgsAsItsInput() {
     Schema bookingSchema =
         Schema.builder()
@@ -1257,36 +1364,23 @@ public final class TaskDelegationTest {
   }
 
   @Test
-  public void taskSubAgentOutsideAWorkflow_isATransferTargetAndNotATool() {
-    TestLlm workerModel = TestLlm.create("Booked.");
-    TestLlm model =
-        TestLlm.create(
-            createFunctionCallLlmResponse(
-                "call_1", "transfer_to_agent", ImmutableMap.of("agent_name", "worker")));
+  public void taskSubAgentUnderAClassicRootAgent_isRejectedWhenTheRunnerIsBuilt() {
     LlmAgent coordinator =
         LlmAgent.builder()
             .name("coordinator")
-            .model(model)
-            .subAgents(task("worker", workerModel))
+            .model(TestLlm.create("ok"))
+            .subAgents(task("worker", TestLlm.create("Booked.")))
             .build();
-    Runner runner =
-        Runner.builder().app(App.builder().name("app").rootAgent(coordinator).build()).build();
-    Session session = runner.sessionService().createSession("app", "user").blockingGet();
 
-    runner.runAsync("user", session.id(), go()).blockingSubscribe();
+    IllegalArgumentException error =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                Runner.builder()
+                    .app(App.builder().name("app").rootAgent(coordinator).build())
+                    .build());
 
-    assertThat(
-            model
-                .getRequests()
-                .get(0)
-                .config()
-                .flatMap(c -> c.tools())
-                .orElse(ImmutableList.of())
-                .stream()
-                .flatMap(tool -> tool.functionDeclarations().orElse(ImmutableList.of()).stream())
-                .map(declaration -> declaration.name().orElse("")))
-        .containsExactly("transfer_to_agent");
-    assertThat(workerModel.getRequests()).hasSize(1);
+    assertThat(error).hasMessageThat().contains("Agents [worker] set a mode");
   }
 
   @Test
