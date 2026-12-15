@@ -54,9 +54,15 @@ public class GeminiDecision extends BaseLlm implements IDecisionModel {
       MediaType.parse("application/json; charset=utf-8");
   private static final ObjectMapper objectMapper = new ObjectMapper();
 
-  public static final String DEFAULT_ENDPOINT =
+  public static final String DEFAULT_DECISION_ENDPOINT =
       "https://generativelanguage.googleapis.com/v1beta/decisions";
-  public static final String DEFAULT_MODEL = "gemini-decision-1";
+  public static final String DEFAULT_DECISION_MODEL = "gemini-decision-1";
+
+  /** @deprecated Use {@link #DEFAULT_DECISION_ENDPOINT} instead. */
+  @Deprecated public static final String DEFAULT_ENDPOINT = DEFAULT_DECISION_ENDPOINT;
+
+  /** @deprecated Use {@link #DEFAULT_DECISION_MODEL} instead. */
+  @Deprecated public static final String DEFAULT_MODEL = DEFAULT_DECISION_MODEL;
 
   // Shared connection pool across all GeminiDecision instances
   private static final OkHttpClient sharedHttpClient =
@@ -71,15 +77,15 @@ public class GeminiDecision extends BaseLlm implements IDecisionModel {
   private final OkHttpClient httpClient;
 
   public GeminiDecision() {
-    this(DEFAULT_MODEL, null, DEFAULT_ENDPOINT, sharedHttpClient);
+    this(DEFAULT_DECISION_MODEL, null, DEFAULT_DECISION_ENDPOINT, sharedHttpClient);
   }
 
   public GeminiDecision(String modelName) {
-    this(modelName, null, DEFAULT_ENDPOINT, sharedHttpClient);
+    this(modelName, null, DEFAULT_DECISION_ENDPOINT, sharedHttpClient);
   }
 
   public GeminiDecision(String modelName, String apiKey) {
-    this(modelName, apiKey, DEFAULT_ENDPOINT, sharedHttpClient);
+    this(modelName, apiKey, DEFAULT_DECISION_ENDPOINT, sharedHttpClient);
   }
 
   public GeminiDecision(String modelName, String apiKey, String endpoint) {
@@ -88,9 +94,9 @@ public class GeminiDecision extends BaseLlm implements IDecisionModel {
 
   public GeminiDecision(
       String modelName, String apiKey, String endpoint, OkHttpClient httpClient) {
-    super(modelName != null && !modelName.isBlank() ? modelName : DEFAULT_MODEL);
+    super(modelName != null && !modelName.isBlank() ? modelName : DEFAULT_DECISION_MODEL);
     this.apiKey = apiKey;
-    this.endpoint = endpoint != null && !endpoint.isBlank() ? endpoint : DEFAULT_ENDPOINT;
+    this.endpoint = endpoint != null && !endpoint.isBlank() ? endpoint : DEFAULT_DECISION_ENDPOINT;
     this.httpClient = httpClient != null ? httpClient : sharedHttpClient;
   }
 
@@ -99,9 +105,9 @@ public class GeminiDecision extends BaseLlm implements IDecisionModel {
   }
 
   public static class Builder {
-    private String modelName = DEFAULT_MODEL;
+    private String modelName = DEFAULT_DECISION_MODEL;
     private String apiKey;
-    private String endpoint = DEFAULT_ENDPOINT;
+    private String endpoint = DEFAULT_DECISION_ENDPOINT;
     private OkHttpClient httpClient;
 
     public Builder modelName(String modelName) {
@@ -133,7 +139,15 @@ public class GeminiDecision extends BaseLlm implements IDecisionModel {
     if (this.apiKey != null && !this.apiKey.isBlank()) {
       return this.apiKey;
     }
-    String envKey = System.getenv("GOOGLE_API_KEY");
+    String envKey = System.getenv("GEMINI_DECISION_API_KEY");
+    if (envKey != null && !envKey.isBlank()) {
+      return envKey;
+    }
+    envKey = System.getenv("GOOGLE_DECISION_API_KEY");
+    if (envKey != null && !envKey.isBlank()) {
+      return envKey;
+    }
+    envKey = System.getenv("GOOGLE_API_KEY");
     if (envKey != null && !envKey.isBlank()) {
       return envKey;
     }
@@ -148,7 +162,19 @@ public class GeminiDecision extends BaseLlm implements IDecisionModel {
     if (this.endpoint != null && !this.endpoint.isBlank()) {
       return this.endpoint;
     }
-    return DEFAULT_ENDPOINT;
+    String envEndpoint = System.getenv("GEMINI_DECISION_ENDPOINT");
+    if (envEndpoint != null && !envEndpoint.isBlank()) {
+      return envEndpoint;
+    }
+    envEndpoint = System.getenv("GOOGLE_DECISION_ENDPOINT");
+    if (envEndpoint != null && !envEndpoint.isBlank()) {
+      return envEndpoint;
+    }
+    envEndpoint = System.getenv("DECISION_API_ENDPOINT");
+    if (envEndpoint != null && !envEndpoint.isBlank()) {
+      return envEndpoint;
+    }
+    return DEFAULT_DECISION_ENDPOINT;
   }
 
   @Override

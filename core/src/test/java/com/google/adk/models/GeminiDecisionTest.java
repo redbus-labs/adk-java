@@ -629,6 +629,16 @@ public class GeminiDecisionTest {
   }
 
   @Test
+  void testDefaultConstantsAndBackwardCompatibility() {
+    assertThat(GeminiDecision.DEFAULT_DECISION_ENDPOINT)
+        .isEqualTo("https://generativelanguage.googleapis.com/v1beta/decisions");
+    assertThat(GeminiDecision.DEFAULT_DECISION_MODEL).isEqualTo("gemini-decision-1");
+    assertThat(GeminiDecision.DEFAULT_ENDPOINT)
+        .isEqualTo(GeminiDecision.DEFAULT_DECISION_ENDPOINT);
+    assertThat(GeminiDecision.DEFAULT_MODEL).isEqualTo(GeminiDecision.DEFAULT_DECISION_MODEL);
+  }
+
+  @Test
   void testConnectThrowsUnsupportedOperationException() {
     assertThrows(
         UnsupportedOperationException.class,
