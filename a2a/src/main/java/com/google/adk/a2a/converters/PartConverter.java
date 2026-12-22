@@ -19,13 +19,15 @@ import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.adk.a2a.common.GenAiFieldMissingException;
+import com.google.adk.models.DisallowedFileUriException;
+import com.google.adk.models.FileUriPolicy;
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.base.Ascii;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.ImmutableSet;
+import com.google.genai.JsonSerializable;
 import com.google.genai.types.Blob;
 import com.google.genai.types.CodeExecutionResult;
 import com.google.genai.types.Content;
@@ -36,6 +38,8 @@ import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.Language;
 import com.google.genai.types.Outcome;
 import com.google.genai.types.Part;
+import com.google.genai.types.ToolCall;
+import com.google.genai.types.ToolResponse;
 import io.a2a.spec.DataPart;
 import io.a2a.spec.FileContent;
 import io.a2a.spec.FilePart;
@@ -76,9 +80,7 @@ public final class PartConverter {
   public static final String A2A_DATA_PART_END_TAG = "</a2a_datapart_json>";
   public static final String A2A_DATA_PART_TEXT_MIME_TYPE = "text/plain";
 
-  private static final int MAX_PLACEHOLDER_VALUE_LENGTH = 128;
-  private static final ImmutableSet<String> LOGGED_URI_SCHEMES =
-      ImmutableSet.of("gs", "https", "http", "file", "data", "ftp", "s3");
+  private static final String THOUGHT_SIGNATURE_KEY = "adk_thought_signature";
   private static final A2APartConverter DEFAULT_CONVERTER =
       defaultConverter(FileUriPolicy.defaultPolicy());
 
@@ -183,10 +185,8 @@ public final class PartConverter {
   private static com.google.genai.types.Part placeholderPart(FilePart filePart) {
     FileWithUri fileWithUri = (FileWithUri) filePart.getFile();
     String text =
-        String.format(
-            "[A2A file reference not loaded: name=\"%s\", mime=\"%s\"]",
-            sanitizeForPlaceholder(fileWithUri.name()),
-            sanitizeForPlaceholder(fileWithUri.mimeType()));
+        FileUriPolicy.placeholderText(
+            "A2A file reference", fileWithUri.name(), fileWithUri.mimeType());
     com.google.genai.types.Part.Builder builder = com.google.genai.types.Part.builder().text(text);
     Map<String, Object> metadata = filePart.getMetadata();
     if (metadata != null && !metadata.isEmpty()) {
@@ -195,38 +195,10 @@ public final class PartConverter {
     return builder.build();
   }
 
-  /** Keeps a caller-chosen value on one line and inside its quotes in the placeholder. */
-  private static String sanitizeForPlaceholder(@Nullable String value) {
-    if (value == null) {
-      return "";
-    }
-    String cleaned =
-        value
-            .codePoints()
-            .map(c -> Character.isISOControl(c) || c == '\u2028' || c == '\u2029' ? ' ' : c)
-            .filter(c -> c != '"' && c != '\\')
-            .collect(StringBuilder::new, StringBuilder::appendCodePoint, StringBuilder::append)
-            .toString()
-            .trim();
-    // Counted in code points, so the cut never splits a surrogate pair.
-    return cleaned
-        .codePoints()
-        .limit(MAX_PLACEHOLDER_VALUE_LENGTH)
-        .collect(StringBuilder::new, StringBuilder::appendCodePoint, StringBuilder::append)
-        .toString();
-  }
-
   /** Names the URI's scheme for logs, without echoing caller-chosen text. */
   @VisibleForTesting
   static String uriScheme(@Nullable String uri) {
-    if (uri == null) {
-      return "none";
-    }
-    String lowerUri = Ascii.toLowerCase(uri);
-    return LOGGED_URI_SCHEMES.stream()
-        .filter(scheme -> lowerUri.startsWith(scheme + ":"))
-        .findFirst()
-        .orElse("other");
+    return FileUriPolicy.loggableScheme(uri);
   }
 
   private static com.google.genai.types.Part convertFilePartToGenAiPart(FilePart filePart) {
@@ -279,10 +251,7 @@ public final class PartConverter {
           com.google.genai.types.Part.builder()
               .functionCall(
                   FunctionCall.builder().name(functionName).id(functionId).args(args).build());
-      if (!metadata.isEmpty()) {
-        builder.partMetadata(metadata);
-      }
-      return builder.build();
+      return withSignatureAndMetadata(builder, metadata);
     }
 
     if (metadataType.equals(A2ADataPartMetadataType.FUNCTION_RESPONSE.getType())) {
@@ -297,10 +266,7 @@ public final class PartConverter {
                       .id(functionId)
                       .response(response)
                       .build());
-      if (!metadata.isEmpty()) {
-        builder.partMetadata(metadata);
-      }
-      return builder.build();
+      return withSignatureAndMetadata(builder, metadata);
     }
 
     if (metadataType.equals(A2ADataPartMetadataType.EXECUTABLE_CODE.getType())) {
@@ -312,10 +278,7 @@ public final class PartConverter {
           com.google.genai.types.Part.builder()
               .executableCode(
                   ExecutableCode.builder().code(code).language(new Language(language)).build());
-      if (!metadata.isEmpty()) {
-        builder.partMetadata(metadata);
-      }
-      return builder.build();
+      return withSignatureAndMetadata(builder, metadata);
     }
 
     if (metadataType.equals(A2ADataPartMetadataType.CODE_EXECUTION_RESULT.getType())) {
@@ -329,10 +292,17 @@ public final class PartConverter {
                       .outcome(new Outcome(outcome))
                       .output(output)
                       .build());
-      if (!metadata.isEmpty()) {
-        builder.partMetadata(metadata);
-      }
-      return builder.build();
+      return withSignatureAndMetadata(builder, metadata);
+    }
+
+    if (metadataType.equals(A2ADataPartMetadataType.TOOL_CALL.getType())) {
+      return withSignatureAndMetadata(
+          Part.builder().toolCall(decodeData(data, ToolCall.class)), metadata);
+    }
+
+    if (metadataType.equals(A2ADataPartMetadataType.TOOL_RESPONSE.getType())) {
+      return withSignatureAndMetadata(
+          Part.builder().toolResponse(decodeData(data, ToolResponse.class)), metadata);
     }
 
     logIfUnlabelledControlPayload(data, metadataType);
@@ -350,7 +320,37 @@ public final class PartConverter {
       }
       return builder.build();
     } catch (JsonProcessingException e) {
-      throw new IllegalArgumentException("Failed to serialize DataPart payload", e);
+      // The exception can quote the payload, so only its type is kept.
+      throw new IllegalArgumentException(
+          "Failed to serialize DataPart payload (" + e.getClass().getSimpleName() + ")");
+    }
+  }
+
+  /**
+   * Builds a typed part after moving any valid thought signature from {@code metadata} onto the
+   * part and attaching the remaining entries as part metadata.
+   */
+  private static Part withSignatureAndMetadata(Part.Builder builder, Map<String, Object> metadata) {
+    removeThoughtSignature(metadata).ifPresent(builder::thoughtSignature);
+    if (!metadata.isEmpty()) {
+      builder.partMetadata(metadata);
+    }
+    return builder.build();
+  }
+
+  /**
+   * Removes the base64 thought signature from {@code metadata} and decodes it, if it is valid. An
+   * invalid one is dropped, so it is not sent on.
+   */
+  private static Optional<byte[]> removeThoughtSignature(Map<String, Object> metadata) {
+    if (!(metadata.remove(THOUGHT_SIGNATURE_KEY) instanceof String encoded)) {
+      return Optional.empty();
+    }
+    try {
+      return Optional.of(Base64.getDecoder().decode(encoded));
+    } catch (IllegalArgumentException e) {
+      logger.warn("Ignoring a thought signature that is not valid base64");
+      return Optional.empty();
     }
   }
 
@@ -418,7 +418,7 @@ public final class PartConverter {
 
     metadata.put(A2AMetadataKey.TYPE.getType(), A2ADataPartMetadataType.FUNCTION_CALL.getType());
 
-    return new DataPart(data.buildOrThrow(), metadata.buildOrThrow());
+    return new DataPart(data.buildOrThrow(), metadata.buildKeepingLast());
   }
 
   private static void addValueIfPresent(
@@ -445,7 +445,54 @@ public final class PartConverter {
     metadata.put(
         A2AMetadataKey.TYPE.getType(), A2ADataPartMetadataType.FUNCTION_RESPONSE.getType());
 
-    return new DataPart(data.buildOrThrow(), metadata.buildOrThrow());
+    return new DataPart(data.buildOrThrow(), metadata.buildKeepingLast());
+  }
+
+  /**
+   * Creates an A2A DataPart of {@code type} holding {@code value}'s JSON fields, as ADK Python
+   * sends a server-side tool call or response.
+   */
+  private static DataPart createTypedDataPart(
+      JsonSerializable value,
+      A2ADataPartMetadataType type,
+      ImmutableMap.Builder<String, Object> metadata) {
+    Map<String, Object> data;
+    try {
+      data = JsonSerializable.objectMapper().convertValue(value, new TypeReference<>() {});
+    } catch (RuntimeException e) {
+      // The exception can quote the payload, so only its type is kept.
+      throw new IllegalArgumentException(
+          "Failed to serialize "
+              + type.getType()
+              + " payload ("
+              + e.getClass().getSimpleName()
+              + ")");
+    }
+    // A part read from a peer already carries this key in its part metadata.
+    metadata.put(A2AMetadataKey.TYPE.getType(), type.getType());
+    return new DataPart(data, metadata.buildKeepingLast());
+  }
+
+  /**
+   * Reads a GenAI type from a DataPart's fields. A snake_case {@code tool_type} is read as {@code
+   * toolType}, as ADK Python and Kotlin accept both.
+   */
+  private static <T extends JsonSerializable> T decodeData(
+      Map<String, Object> data, Class<T> type) {
+    if (!data.containsKey("toolType") && data.containsKey("tool_type")) {
+      data.put("toolType", data.get("tool_type"));
+    }
+    try {
+      return JsonSerializable.objectMapper().convertValue(data, type);
+    } catch (RuntimeException e) {
+      // The exception can quote the payload, so only its type is kept.
+      throw new IllegalArgumentException(
+          "Failed to parse DataPart payload as "
+              + type.getSimpleName()
+              + " ("
+              + e.getClass().getSimpleName()
+              + ")");
+    }
   }
 
   /**
@@ -468,7 +515,7 @@ public final class PartConverter {
     metadata.put(
         A2AMetadataKey.TYPE.getType(), A2ADataPartMetadataType.CODE_EXECUTION_RESULT.getType());
 
-    return new DataPart(data.buildOrThrow(), metadata.buildOrThrow());
+    return new DataPart(data.buildOrThrow(), metadata.buildKeepingLast());
   }
 
   /**
@@ -490,7 +537,7 @@ public final class PartConverter {
 
     metadata.put(A2AMetadataKey.TYPE.getType(), A2ADataPartMetadataType.EXECUTABLE_CODE.getType());
 
-    return new DataPart(data.buildOrThrow(), metadata.buildOrThrow());
+    return new DataPart(data.buildOrThrow(), metadata.buildKeepingLast());
   }
 
   /**
@@ -536,7 +583,11 @@ public final class PartConverter {
 
       return new DataPart(deserialized.getData(), mergedMetadata.buildKeepingLast());
     } catch (Exception e) {
-      throw new IllegalArgumentException("Failed to parse DataPart payload from inlineData", e);
+      // The exception can quote the payload, so only its type is kept.
+      throw new IllegalArgumentException(
+          "Failed to parse DataPart payload from inlineData ("
+              + e.getClass().getSimpleName()
+              + ")");
     }
   }
 
@@ -548,10 +599,11 @@ public final class PartConverter {
       throw new GenAiFieldMissingException("GenAI part cannot be null");
     }
     ImmutableMap.Builder<String, Object> metadata = ImmutableMap.builder();
+    // Copied first, so the keys this converter puts win over a peer's copied ones.
+    part.partMetadata().ifPresent(metadata::putAll);
     if (isPartial) {
       metadata.put(A2AMetadataKey.PARTIAL.getType(), true);
     }
-    part.partMetadata().ifPresent(metadata::putAll);
 
     if (part.text().isPresent()) {
       addValueIfPresent(metadata, "thought", part.thought());
@@ -559,36 +611,39 @@ public final class PartConverter {
     }
 
     if (part.inlineData().isPresent() && isDataPartInlineData(part.inlineData().get())) {
-      return inlineDataToA2ADataPart(part.inlineData().get(), metadata.buildOrThrow());
+      return inlineDataToA2ADataPart(part.inlineData().get(), metadata.buildKeepingLast());
     }
 
     if (part.fileData().isPresent() || part.inlineData().isPresent()) {
       return filePartToA2A(part, metadata);
     }
 
-    if (part.functionCall().isPresent()
-        || part.functionResponse().isPresent()
-        || part.executableCode().isPresent()
-        || part.codeExecutionResult().isPresent()) {
-      return dataPartToA2A(part, metadata);
-    }
-
-    throw new IllegalArgumentException("Unsupported GenAI part type: " + part);
-  }
-
-  private static DataPart dataPartToA2A(Part part, ImmutableMap.Builder<String, Object> metadata) {
-
+    // A typed data part carries the part's thought signature, as in ADK Python and Kotlin.
+    part.thoughtSignature()
+        .ifPresent(signature ->
+            metadata.put(THOUGHT_SIGNATURE_KEY, Base64.getEncoder().encodeToString(signature)));
     if (part.functionCall().isPresent()) {
       return createDataPartFromFunctionCall(part.functionCall().get(), metadata);
-    } else if (part.functionResponse().isPresent()) {
+    }
+    if (part.functionResponse().isPresent()) {
       return createDataPartFromFunctionResponse(part.functionResponse().get(), metadata);
-    } else if (part.codeExecutionResult().isPresent()) {
+    }
+    if (part.codeExecutionResult().isPresent()) {
       return createDataPartFromCodeExecutionResult(part.codeExecutionResult().get(), metadata);
-    } else if (part.executableCode().isPresent()) {
+    }
+    if (part.executableCode().isPresent()) {
       return createDataPartFromExecutableCode(part.executableCode().get(), metadata);
     }
+    if (part.toolCall().isPresent()) {
+      return createTypedDataPart(
+          part.toolCall().get(), A2ADataPartMetadataType.TOOL_CALL, metadata);
+    }
+    if (part.toolResponse().isPresent()) {
+      return createTypedDataPart(
+          part.toolResponse().get(), A2ADataPartMetadataType.TOOL_RESPONSE, metadata);
+    }
 
-    throw new IllegalArgumentException("Unsupported GenAI data part type: " + part);
+    throw new IllegalArgumentException("Unsupported GenAI part type");
   }
 
   private static FilePart filePartToA2A(Part part, ImmutableMap.Builder<String, Object> metadata) {
@@ -597,7 +652,7 @@ public final class PartConverter {
       String uri = fileData.fileUri().orElse(null);
       String mime = fileData.mimeType().orElse(null);
       String name = fileData.displayName().orElse(null);
-      return new FilePart(new FileWithUri(mime, name, uri), metadata.buildOrThrow());
+      return new FilePart(new FileWithUri(mime, name, uri), metadata.buildKeepingLast());
     }
     Blob blob = part.inlineData().get();
     byte[] bytes = blob.data().orElse(null);
@@ -605,7 +660,7 @@ public final class PartConverter {
     addValueIfPresent(metadata, "video_metadata", part.videoMetadata());
     return new FilePart(
         new FileWithBytes(blob.mimeType().orElse(null), blob.displayName().orElse(null), encoded),
-        metadata.buildOrThrow());
+        metadata.buildKeepingLast());
   }
 
   /**
@@ -672,7 +727,8 @@ public final class PartConverter {
       try {
         return objectMapper.readValue(str, Map.class);
       } catch (JsonProcessingException e) {
-        logger.warn("Failed to parse map from string payload", e);
+        // The parser's message quotes the peer's text, so only the exception's type is logged.
+        logger.warn("Failed to parse map from string payload ({})", e.getClass().getSimpleName());
         Map<String, Object> fallback = new HashMap<>();
         fallback.put("value", str);
         return fallback;

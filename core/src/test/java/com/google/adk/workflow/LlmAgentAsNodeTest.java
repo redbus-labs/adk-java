@@ -243,14 +243,14 @@ public final class LlmAgentAsNodeTest {
   }
 
   @Test
-  public void runAsync_agentWithoutAModeAfterASingleTurnNode_keepsTheHistory() {
+  public void runAsync_standaloneAgentWithoutAModeAfterASingleTurnNode_getsTheAnswerAsItsTurn() {
     LlmAgent first = singleTurnAgent("first", modelAnswering("Paris"));
     TestLlm laterModel = TestLlm.create("done");
     LlmAgent later = LlmAgent.builder().name("later").model(laterModel).build();
 
     run(chain(first, later), "Capital of France?");
 
-    assertThat(laterModel.getLastRequest().contents()).contains(userTurn("Capital of France?"));
+    assertThat(laterModel.getLastRequest().contents()).containsExactly(userTurn("Paris"));
   }
 
   @Test
@@ -277,22 +277,23 @@ public final class LlmAgentAsNodeTest {
   }
 
   @Test
-  public void runAsync_agentWithoutAMode_doesNotGetItsNodeInput() {
+  public void runAsync_standaloneAgentWithoutAMode_getsItsNodeInput() {
     TestLlm model = TestLlm.create("done");
 
     runAfterSource("current task", LlmAgent.builder().name("worker").model(model).build());
 
-    assertThat(model.getLastRequest().contents()).doesNotContain(userTurn("current task"));
+    assertThat(model.getLastRequest().contents()).containsExactly(userTurn("current task"));
   }
 
   @Test
-  public void runAsync_agentWithoutAMode_keepsItsIdentity() {
+  public void runAsync_standaloneAgentWithoutAMode_getsNoIdentity() {
     TestLlm model = TestLlm.create("done");
 
     runAfterSource("go", LlmAgent.builder().name("worker").model(model).build());
 
+    // As a single-turn node, as in ADK Kotlin and Python.
     assertThat(String.join("\n", model.getLastRequest().getSystemInstructions()))
-        .contains("Your internal name is \"worker\"");
+        .doesNotContain("Your internal name is \"worker\"");
   }
 
   @Test
@@ -715,12 +716,13 @@ public final class LlmAgentAsNodeTest {
   }
 
   @Test
-  public void runAsync_agentWithoutAMode_givesNoOutput() {
+  public void runAsync_standaloneAgentWithoutAMode_givesItsAnswerAsOutput() {
     LlmAgent agent = LlmAgent.builder().name("worker").model(modelAnswering("done")).build();
 
     NodeRun nodeRun = runWithSuccessor(agent);
 
-    assertThat(nodeRun.output()).isNull();
+    // As in ADK Kotlin, a standalone agent without a mode runs single-turn.
+    assertThat(nodeRun.output()).isEqualTo("done");
   }
 
   @Test
@@ -782,6 +784,106 @@ public final class LlmAgentAsNodeTest {
 
     assertThat(model.getRequests()).hasSize(3);
     assertThat(events.stream().map(Event::stringifyContent)).contains("found it");
+  }
+
+  @Test
+  public void runAsync_singleTurnAgentWithANodeConfig_retriesItsFailedModelCall() {
+    TestLlm model = failingOnceThenAnswering(createTextLlmResponse("recovered"));
+    LlmAgent worker =
+        LlmAgent.builder()
+            .name("worker")
+            .model(model)
+            .mode(AgentMode.SINGLE_TURN)
+            .nodeConfig(retrying(2))
+            .build();
+    WorkflowSession session = new WorkflowSession(chain(worker, captureInput("reply")));
+
+    ImmutableList<Event> events = session.turn(go());
+
+    assertThat(model.getRequests()).hasSize(2);
+    assertThat(replyInput(events)).isEqualTo("recovered");
+  }
+
+  @Test
+  public void runAsync_taskAgentWithANodeConfig_retriesItsFailedModelCall() {
+    TestLlm model =
+        failingOnceThenAnswering(
+            createFunctionCallLlmResponse(
+                "finish_1", "finish_task", ImmutableMap.of("result", "memo")));
+    LlmAgent task =
+        LlmAgent.builder()
+            .name("task")
+            .model(model)
+            .mode(AgentMode.TASK)
+            .nodeConfig(retrying(2))
+            .build();
+    WorkflowSession session = new WorkflowSession(chain(task, captureInput("after")));
+
+    ImmutableList<Event> events = session.turn(go());
+
+    assertThat(model.getRequests()).hasSize(2);
+    assertThat(outputEventAt(events, "wf@1/after@1").output())
+        .hasValue(ImmutableMap.of("received", ImmutableMap.of("result", "memo")));
+  }
+
+  @Test
+  public void runAsync_chatAgentWithANodeConfig_retriesItsFailedModelCall() {
+    TestLlm model = failingOnceThenAnswering(createTextLlmResponse("Hi there."));
+    LlmAgent chat =
+        LlmAgent.builder()
+            .name("chat")
+            .model(model)
+            .mode(AgentMode.CHAT)
+            .nodeConfig(retrying(2))
+            .build();
+    WorkflowSession session =
+        new WorkflowSession(
+            Workflow.builder().name("wf").edges(new Edge(Start.INSTANCE, chat)).build());
+
+    ImmutableList<Event> events = session.turn(go());
+
+    assertThat(model.getRequests()).hasSize(2);
+    assertThat(events.stream().map(Event::stringifyContent)).contains("Hi there.");
+  }
+
+  @Test
+  public void runAsync_agentOverrunningItsNodeTimeout_failsNamingTheAgent() {
+    TestLlm model = new TestLlm(Flowable::never);
+    LlmAgent worker =
+        LlmAgent.builder()
+            .name("worker")
+            .model(model)
+            .nodeConfig(NodeConfig.builder().timeout(Duration.ofMillis(100)).build())
+            .build();
+    Workflow workflow =
+        Workflow.builder().name("wf").edges(new Edge(Start.INSTANCE, worker)).build();
+
+    var thrown = assertThrows(NodeTimeoutException.class, () -> run(workflow, "go"));
+
+    assertThat(thrown.nodeName()).isEqualTo("worker");
+  }
+
+  @Test
+  public void runAsync_agentTimingOutWithANodeConfigRetry_runsAgainAndHandsItsAnswerOn() {
+    AtomicInteger calls = new AtomicInteger();
+    TestLlm model =
+        new TestLlm(() ->
+            calls.incrementAndGet() == 1
+                ? Flowable.never()
+                : Flowable.just(createTextLlmResponse("recovered")));
+    LlmAgent worker =
+        LlmAgent.builder()
+            .name("worker")
+            .model(model)
+            .mode(AgentMode.SINGLE_TURN)
+            .nodeConfig(retryingOnTimeout())
+            .build();
+    WorkflowSession session = new WorkflowSession(chain(worker, captureInput("reply")));
+
+    ImmutableList<Event> events = session.turn(go());
+
+    assertThat(calls.get()).isEqualTo(2);
+    assertThat(replyInput(events)).isEqualTo("recovered");
   }
 
   @Test
@@ -854,8 +956,12 @@ public final class LlmAgentAsNodeTest {
   public void runAsync_resumableAppRetriesAnAgentWhoseToolFailed_callsTheModelAgain() {
     TestLlm model = modelCallingLookupUntilAnswered();
     LlmAgent worker =
-        withNodeConfig(
-            LlmAgent.builder().name("worker").model(model).tools(failsOnce()), retrying(2));
+        LlmAgent.builder()
+            .name("worker")
+            .model(model)
+            .tools(failsOnce())
+            .nodeConfig(retrying(2))
+            .build();
     WorkflowSession session =
         new WorkflowSession(
             Workflow.builder().name("wf").edges(new Edge(Start.INSTANCE, worker)).build());
@@ -870,9 +976,12 @@ public final class LlmAgentAsNodeTest {
   public void runAsync_resumableAppRetriesAnAgentWhoseToolTimedOut_callsTheModelAgain() {
     TestLlm model = modelCallingLookupUntilAnswered();
     LlmAgent worker =
-        withNodeConfig(
-            LlmAgent.builder().name("worker").model(model).tools(stallsOnce()),
-            retryingOnTimeout());
+        LlmAgent.builder()
+            .name("worker")
+            .model(model)
+            .tools(stallsOnce())
+            .nodeConfig(retryingOnTimeout())
+            .build();
     WorkflowSession session =
         new WorkflowSession(
             Workflow.builder().name("wf").edges(new Edge(Start.INSTANCE, worker)).build());
@@ -886,13 +995,13 @@ public final class LlmAgentAsNodeTest {
   @Test
   public void runAsync_resumableAppRetriesASingleTurnAgentWhoseToolFailed_outputsItsAnswer() {
     LlmAgent worker =
-        withNodeConfig(
-            LlmAgent.builder()
-                .name("worker")
-                .model(modelCallingLookupUntilAnswered())
-                .mode(AgentMode.SINGLE_TURN)
-                .tools(failsOnce()),
-            retrying(2));
+        LlmAgent.builder()
+            .name("worker")
+            .model(modelCallingLookupUntilAnswered())
+            .mode(AgentMode.SINGLE_TURN)
+            .tools(failsOnce())
+            .nodeConfig(retrying(2))
+            .build();
     WorkflowSession session =
         new WorkflowSession(
             Workflow.builder()
@@ -913,8 +1022,12 @@ public final class LlmAgentAsNodeTest {
             createTextLlmResponse("draft"),
             createTextLlmResponse("final"));
     LlmAgent worker =
-        withNodeConfig(
-            LlmAgent.builder().name("worker").model(model).tools(failsOnce()), retrying(2));
+        LlmAgent.builder()
+            .name("worker")
+            .model(model)
+            .tools(failsOnce())
+            .nodeConfig(retrying(2))
+            .build();
     AtomicInteger reviews = new AtomicInteger();
     Node review =
         new TestNode(
@@ -960,12 +1073,12 @@ public final class LlmAgentAsNodeTest {
     TestLlm firstModel =
         TestLlm.create(createLlmResponse(approveAndLookUp), createTextLlmResponse("first done"));
     LlmAgent first =
-        withNodeConfig(
-            LlmAgent.builder()
-                .name("first")
-                .model(firstModel)
-                .tools(pendingFunctionTool(), failsOnce()),
-            retrying(2));
+        LlmAgent.builder()
+            .name("first")
+            .model(firstModel)
+            .tools(pendingFunctionTool(), failsOnce())
+            .nodeConfig(retrying(2))
+            .build();
     TestLlm secondModel = TestLlm.create(createTextLlmResponse("second done"));
     LlmAgent second = LlmAgent.builder().name("second").model(secondModel).build();
     WorkflowSession session =
@@ -1277,7 +1390,7 @@ public final class LlmAgentAsNodeTest {
   }
 
   @Test
-  public void runAsync_userEventFromACustomNode_staysVisibleToALaterAgent() {
+  public void runAsync_userEventFromACustomNode_staysVisibleToALaterChatAgent() {
     Node custom =
         new TestNode(
             "custom",
@@ -1287,9 +1400,18 @@ public final class LlmAgentAsNodeTest {
                   Event.builder().id("relayed").content(userTurn("relayed message")).build());
             });
     TestLlm model = TestLlm.create("done");
+    LlmAgent later = LlmAgent.builder().name("later").model(model).mode(AgentMode.CHAT).build();
+    Node caller =
+        dispatcher(
+            "caller",
+            (ctx, input) ->
+                ctx.runNode(custom, input)
+                    .ignoreElement()
+                    .andThen(ctx.runNode(later, input).toFlowable()));
 
-    run(chain(custom, LlmAgent.builder().name("later").model(model).build()), "go");
+    run(Workflow.builder().name("wf").edges(new Edge(Start.INSTANCE, caller)).build(), "go");
 
+    // Only another single-turn node's input is hidden, not a custom node's user event.
     assertThat(model.getLastRequest().contents()).contains(userTurn("relayed message"));
   }
 
@@ -1817,6 +1939,15 @@ public final class LlmAgentAsNodeTest {
         .build();
   }
 
+  /** Returns a model that fails like an unavailable backend on its first call, then answers. */
+  private static TestLlm failingOnceThenAnswering(LlmResponse answer) {
+    AtomicInteger calls = new AtomicInteger();
+    return new TestLlm(() ->
+        calls.incrementAndGet() == 1
+            ? Flowable.error(new IllegalStateException("unavailable"))
+            : Flowable.just(answer));
+  }
+
   /** Returns a model that calls {@code lookup}, calls it again, then answers "found it". */
   private static TestLlm modelCallingLookupUntilAnswered() {
     return TestLlm.create(
@@ -1828,16 +1959,6 @@ public final class LlmAgentAsNodeTest {
   /** Returns a node config that times out after 300 ms and retries once. */
   private static NodeConfig retryingOnTimeout() {
     return retrying(2).toBuilder().timeout(Duration.ofMillis(300)).build();
-  }
-
-  /** Returns the agent that {@code builder} builds, as a node with {@code config}. */
-  private static LlmAgent withNodeConfig(LlmAgent.Builder builder, NodeConfig config) {
-    return new LlmAgent(builder) {
-      @Override
-      public NodeConfig config() {
-        return config;
-      }
-    };
   }
 
   /** Returns a {@code lookup} tool whose first call fails, as a flaky backend's does. */

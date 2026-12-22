@@ -18,16 +18,21 @@ package com.google.adk.runner;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Strings.emptyToNull;
+import static com.google.common.base.Strings.isNullOrEmpty;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static java.util.stream.Collectors.toCollection;
 
 import com.google.adk.agents.ActiveStreamingTool;
+import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.ContextCacheConfig;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LiveRequestQueue;
 import com.google.adk.agents.LlmAgent;
+import com.google.adk.agents.LoopAgent;
 import com.google.adk.agents.NodeViewAgent;
+import com.google.adk.agents.ParallelAgent;
 import com.google.adk.agents.Role;
 import com.google.adk.agents.RunConfig;
 import com.google.adk.agents.SequentialAgent;
@@ -38,9 +43,11 @@ import com.google.adk.artifacts.BaseArtifactService;
 import com.google.adk.artifacts.InMemoryArtifactService;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
+import com.google.adk.flows.llmflows.FileUris;
 import com.google.adk.flows.llmflows.Functions;
 import com.google.adk.flows.llmflows.PersistBarrier;
 import com.google.adk.memory.BaseMemoryService;
+import com.google.adk.models.FileUriPolicy;
 import com.google.adk.models.Model;
 import com.google.adk.platform.UuidProvider;
 import com.google.adk.plugins.Plugin;
@@ -60,6 +67,8 @@ import com.google.adk.workflow.Edge;
 import com.google.adk.workflow.Node;
 import com.google.adk.workflow.NodeInfo;
 import com.google.adk.workflow.NodeRunner;
+import com.google.adk.workflow.NodeTracing;
+import com.google.adk.workflow.NodeValidation;
 import com.google.adk.workflow.Workflow;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -72,9 +81,8 @@ import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.Modality;
 import com.google.genai.types.Part;
-import io.opentelemetry.api.trace.Span;
-import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.context.Context;
+import io.opentelemetry.context.Scope;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Maybe;
@@ -107,6 +115,9 @@ public class Runner {
 
   private final BaseAgent agent;
   private final @Nullable Node node;
+  // The LlmAgent passed as the app's root node, whose agent tree runs on the node path, or null.
+  private final @Nullable LlmAgent rootLlmAgent;
+  private final boolean rootOnNodePath;
   private final String appName;
   private final BaseArtifactService artifactService;
   private final BaseSessionService sessionService;
@@ -115,6 +126,7 @@ public class Runner {
   @Nullable private final EventsCompactionConfig eventsCompactionConfig;
   @Nullable private final ContextCacheConfig contextCacheConfig;
   private final @Nullable ResumabilityConfig resumabilityConfig;
+  private final FileUriPolicy fileUriPolicy;
   @Nullable private final Scheduler scheduler;
   private final InstantSource instantSource;
   private final UuidProvider uuidProvider;
@@ -135,6 +147,7 @@ public class Runner {
     @Nullable private Scheduler scheduler = null;
     private InstantSource instantSource = InstantSource.system();
     private UuidProvider uuidProvider = UuidProvider.SYSTEM;
+    private @Nullable FileUriPolicy fileUriPolicy;
 
     @CanIgnoreReturnValue
     public Builder app(App app) {
@@ -246,6 +259,25 @@ public class Runner {
       return this;
     }
 
+    /**
+     * Sets the policy deciding which file URIs reach the model, in place of {@link
+     * App#fileUriPolicy()}; see {@link App.Builder#fileUriPolicy}. {@code null} (the default) keeps
+     * the app's policy, or {@link FileUriPolicy#defaultPolicy()}. Own artifacts stay admitted as
+     * {@link App.Builder#fileUriPolicy} says. Live connections are checked too.
+     */
+    @Experimental
+    @CanIgnoreReturnValue
+    public Builder fileUriPolicy(@Nullable FileUriPolicy fileUriPolicy) {
+      this.fileUriPolicy = fileUriPolicy;
+      return this;
+    }
+
+    /**
+     * Builds the runner.
+     *
+     * @throws IllegalArgumentException if the root runs on the classic flow, as any agent other
+     *     than an {@link LlmAgent} root node does, and any agent in its tree sets a mode.
+     */
     // OVERWRITE is the documented default of new InMemorySessionService() until callers migrate.
     @SuppressWarnings("deprecation")
     public Runner build() {
@@ -256,6 +288,7 @@ public class Runner {
       EventsCompactionConfig buildEventsCompactionConfig;
       ContextCacheConfig buildContextCacheConfig;
       ResumabilityConfig buildResumabilityConfig;
+      FileUriPolicy buildFileUriPolicy;
 
       if (this.app != null) {
         if (this.agent != null) {
@@ -271,6 +304,8 @@ public class Runner {
         buildEventsCompactionConfig = this.app.eventsCompactionConfig();
         buildContextCacheConfig = this.app.contextCacheConfig();
         buildResumabilityConfig = this.app.resumabilityConfig();
+        buildFileUriPolicy =
+            this.fileUriPolicy != null ? this.fileUriPolicy : this.app.fileUriPolicy();
       } else {
         buildAgent = this.agent;
         buildNode = null;
@@ -279,6 +314,7 @@ public class Runner {
         buildEventsCompactionConfig = null;
         buildContextCacheConfig = null;
         buildResumabilityConfig = null;
+        buildFileUriPolicy = this.fileUriPolicy;
       }
 
       if (buildAgent == null) {
@@ -312,6 +348,7 @@ public class Runner {
           buildEventsCompactionConfig,
           buildContextCacheConfig,
           buildResumabilityConfig,
+          buildFileUriPolicy,
           scheduler,
           instantSource,
           uuidProvider);
@@ -325,6 +362,8 @@ public class Runner {
   /**
    * Creates a new {@code Runner}.
    *
+   * @throws IllegalArgumentException if any agent in {@code agent}'s tree sets a mode, which needs
+   *     the root {@link LlmAgent} passed as an app's root node.
    * @deprecated Use {@link Runner.Builder} instead.
    */
   @Deprecated
@@ -340,6 +379,8 @@ public class Runner {
   /**
    * Creates a new {@code Runner} with a list of plugins.
    *
+   * @throws IllegalArgumentException if any agent in {@code agent}'s tree sets a mode, which needs
+   *     the root {@link LlmAgent} passed as an app's root node.
    * @deprecated Use {@link Runner.Builder} instead.
    */
   @Deprecated
@@ -356,6 +397,8 @@ public class Runner {
   /**
    * Creates a new {@code Runner} with a list of plugins.
    *
+   * @throws IllegalArgumentException if any agent in {@code agent}'s tree sets a mode, which needs
+   *     the root {@link LlmAgent} passed as an app's root node.
    * @deprecated Use {@link Runner.Builder} instead.
    */
   @Deprecated
@@ -383,6 +426,8 @@ public class Runner {
   /**
    * Creates a new {@code Runner} with a resumability config.
    *
+   * @throws IllegalArgumentException if any agent in {@code agent}'s tree sets a mode, which needs
+   *     the root {@link LlmAgent} passed as an app's root node.
    * @deprecated Use {@link Runner.Builder} instead.
    */
   @Deprecated
@@ -398,6 +443,39 @@ public class Runner {
       @Nullable ResumabilityConfig resumabilityConfig) {
     this(
         agent,
+        appName,
+        artifactService,
+        sessionService,
+        memoryService,
+        plugins,
+        eventsCompactionConfig,
+        contextCacheConfig,
+        resumabilityConfig,
+        /* fileUriPolicy= */ null);
+  }
+
+  /**
+   * Creates a new {@code Runner} with a file URI policy, for a subclass that cannot use {@link
+   * Runner.Builder}; see {@link Builder#fileUriPolicy}. {@code null} selects {@link
+   * FileUriPolicy#defaultPolicy()}.
+   *
+   * @throws IllegalArgumentException if any agent in {@code agent}'s tree sets a mode, which needs
+   *     the root {@link LlmAgent} passed as an app's root node.
+   */
+  @Experimental
+  protected Runner(
+      BaseAgent agent,
+      String appName,
+      BaseArtifactService artifactService,
+      BaseSessionService sessionService,
+      @Nullable BaseMemoryService memoryService,
+      List<? extends Plugin> plugins,
+      @Nullable EventsCompactionConfig eventsCompactionConfig,
+      @Nullable ContextCacheConfig contextCacheConfig,
+      @Nullable ResumabilityConfig resumabilityConfig,
+      @Nullable FileUriPolicy fileUriPolicy) {
+    this(
+        agent,
         /* node= */ null,
         appName,
         artifactService,
@@ -407,6 +485,7 @@ public class Runner {
         eventsCompactionConfig,
         contextCacheConfig,
         resumabilityConfig,
+        fileUriPolicy,
         /* scheduler= */ null,
         InstantSource.system(),
         UuidProvider.SYSTEM);
@@ -423,6 +502,7 @@ public class Runner {
       @Nullable EventsCompactionConfig eventsCompactionConfig,
       @Nullable ContextCacheConfig contextCacheConfig,
       @Nullable ResumabilityConfig resumabilityConfig,
+      @Nullable FileUriPolicy fileUriPolicy,
       @Nullable Scheduler scheduler,
       InstantSource instantSource,
       UuidProvider uuidProvider) {
@@ -431,15 +511,37 @@ public class Runner {
         "A node view agent cannot run on its own; run its node through an app's root node.");
     this.agent = agent;
     this.node = node;
+    this.rootLlmAgent = node instanceof LlmAgent llmAgent ? llmAgent : null;
+    this.rootOnNodePath = rootLlmAgent != null;
+    if (rootLlmAgent != null) {
+      checkArgument(
+          !rootLlmAgent.hasMode(AgentMode.SINGLE_TURN),
+          "LlmAgent as root agent must have mode='chat' or 'task', but got mode='single_turn'.");
+      NodeValidation.validateAgentNames(rootLlmAgent);
+    } else if (node == null || node instanceof BaseAgent) {
+      // An agent root keeps the classic flow, so, as in ADK Kotlin, its tree sets no mode.
+      List<String> agentsWithMode = new ArrayList<>();
+      addAgentsWithMode(node instanceof BaseAgent nodeAgent ? nodeAgent : agent, agentsWithMode);
+      checkArgument(
+          agentsWithMode.isEmpty(),
+          "Agents %s set a mode, which needs the root LlmAgent passed as a node, such as with"
+              + " App.builder().rootNode(...).",
+          agentsWithMode);
+    }
     this.appName = appName;
     this.artifactService = artifactService;
     this.sessionService = sessionService;
     this.memoryService = memoryService;
     this.pluginManager = new PluginManager(plugins);
+    // A root LlmAgent node lends its model to the default summarizer, as a root agent does.
     this.eventsCompactionConfig =
-        createEventsCompactionConfig(agent, eventsCompactionConfig, instantSource, uuidProvider);
+        createEventsCompactionConfig(
+            routingRoot(), eventsCompactionConfig, instantSource, uuidProvider);
     this.contextCacheConfig = contextCacheConfig;
     this.resumabilityConfig = resumabilityConfig;
+    this.fileUriPolicy =
+        withOwnArtifacts(
+            fileUriPolicy != null ? fileUriPolicy : FileUriPolicy.defaultPolicy(), artifactService);
     this.scheduler = scheduler;
     this.instantSource = instantSource;
     this.uuidProvider = uuidProvider;
@@ -448,6 +550,8 @@ public class Runner {
   /**
    * Creates a new {@code Runner}.
    *
+   * @throws IllegalArgumentException if any agent in {@code agent}'s tree sets a mode, which needs
+   *     the root {@link LlmAgent} passed as an app's root node.
    * @deprecated Use {@link Runner.Builder} instead.
    */
   @Deprecated
@@ -467,7 +571,6 @@ public class Runner {
    * Returns the workflow node this runner runs, or empty when it runs an agent tree. When it runs a
    * node, {@link #agent()} returns a {@link NodeViewAgent} that stands in for it.
    */
-  @Experimental
   public Optional<Node> node() {
     return Optional.ofNullable(node);
   }
@@ -478,6 +581,15 @@ public class Runner {
 
   public BaseArtifactService artifactService() {
     return this.artifactService;
+  }
+
+  /**
+   * Returns the policy this runner checks file URIs against, including the session's own GCS
+   * artifacts when its artifact service reports a bucket; see {@link Builder#fileUriPolicy}.
+   */
+  @Experimental
+  public FileUriPolicy fileUriPolicy() {
+    return this.fileUriPolicy;
   }
 
   public BaseSessionService sessionService() {
@@ -540,7 +652,7 @@ public class Runner {
    * <p>{@code newMessage} is never modified; when inline blobs are saved as artifacts, the returned
    * event carries a copy in which the blob data is replaced by placeholders.
    *
-   * @throws IllegalArgumentException if message has no parts.
+   * @throws IllegalArgumentException if message has no parts
    */
   private Single<Event> createUserMessageEvent(
       Session session,
@@ -552,7 +664,6 @@ public class Runner {
     checkArgument(newMessage.parts().isPresent(), "No parts in the new_message.");
     // As in Python, the call that the first answer matches gives the branch and scope.
     Event answeredCall = callAnsweredFirst(session, newMessage).orElse(null);
-
     Content messageToAppend = newMessage;
     Completable saveArtifactsFlow = Completable.complete();
     if (this.artifactService != null && saveInputBlobsAsArtifacts) {
@@ -560,7 +671,7 @@ public class Runner {
       // the artifact data with a file name placeholder. The rewrite happens on a copy of the parts
       // list: the caller's list may be immutable, and the caller does not expect the message it
       // passed to runAsync to be modified.
-      List<Part> parts = new ArrayList<>(newMessage.parts().get());
+      List<Part> parts = new ArrayList<>(messageToAppend.parts().get());
       for (int i = 0; i < parts.size(); i++) {
         Part part = parts.get(i);
         if (part.inlineData().isEmpty()) {
@@ -577,7 +688,7 @@ public class Runner {
             i,
             Part.fromText("Uploaded file: " + fileName + ". It has been saved to the artifacts"));
       }
-      messageToAppend = newMessage.toBuilder().parts(ImmutableList.copyOf(parts)).build();
+      messageToAppend = messageToAppend.toBuilder().parts(ImmutableList.copyOf(parts)).build();
     }
     Event.Builder eventBuilder =
         Event.builder()
@@ -628,25 +739,47 @@ public class Runner {
       RunConfig runConfig,
       @Nullable Map<String, Object> stateDelta) {
     Flowable<Event> result =
-        Flowable.defer(() ->
-                this.sessionService
-                    .getSession(appName, userId, sessionId, Optional.empty())
-                    .switchIfEmpty(
-                        Single.defer(() -> {
-                          if (runConfig.autoCreateSession()) {
-                            return this.sessionService.createSession(
-                                appName, userId, (Map<String, Object>) null, sessionId);
-                          }
-                          return Single.error(
-                              new IllegalArgumentException(
-                                  String.format(
-                                      "Session not found: %s for user %s", sessionId, userId)));
-                        }))
-                    .flatMapPublisher(
-                        session -> this.runAsyncImpl(session, newMessage, runConfig, stateDelta)))
-            .compose(Tracing.trace("invocation"));
+        Flowable.defer(() -> {
+              // A session service may load the session on another thread.
+              Context invocationSpanContext = Context.current();
+              return this.sessionService
+                  .getSession(appName, userId, sessionId, Optional.empty())
+                  .switchIfEmpty(
+                      Single.defer(() -> {
+                        if (runConfig.autoCreateSession()) {
+                          return this.sessionService.createSession(
+                              appName, userId, (Map<String, Object>) null, sessionId);
+                        }
+                        return Single.error(
+                            new IllegalArgumentException(
+                                String.format(
+                                    "Session not found: %s for user %s", sessionId, userId)));
+                      }))
+                  .flatMapPublisher(session ->
+                      // A no-op unless the root is a workflow, as in Python ADK.
+                      NodeTracing.traceTurn(
+                              node,
+                              session.id(),
+                              this.runAsyncImpl(session, newMessage, runConfig, stateDelta))
+                          .compose(Tracing.<Event>withContext(invocationSpanContext)));
+            })
+            .compose(traceInvocation());
 
     return serializePerSession(sessionId, result);
+  }
+
+  /**
+   * Returns a transformer that runs a turn in an {@code invocation} span, which records any error
+   * the turn ends with, as Python ADK's {@code record_invocation} does.
+   */
+  private static <T> Tracing.TracerProvider<T> traceInvocation() {
+    return Tracing.<T>trace("invocation")
+        .onError((span, error) -> {
+          // A node waiting on the user pauses the turn rather than failing it.
+          if (!NodeRunner.isWaitSignal(error)) {
+            Tracing.recordFailure(span, error, Tracing.failureDescription(error));
+          }
+        });
   }
 
   /** See {@link #runAsync(String, String, Content, RunConfig, Map)}. */
@@ -676,10 +809,11 @@ public class Runner {
   /**
    * Runs the agent, resuming an existing invocation instead of starting a new one. The invocation
    * is resolved from {@code invocationId}, or from a function response carried by {@code
-   * newMessage}; for a workflow node root, a plain message instead joins the invocation of a task
-   * that waits on the user. Agent checkpoints are rehydrated from history and an invocation whose
-   * active agent already finished resolves to a no-op, while a workflow node root rebuilds its
-   * progress from the invocation's events even when the app is not resumable.
+   * newMessage}; for a workflow node root, a plain message instead joins the invocation of a scoped
+   * run that waits on the user. Agent checkpoints are rehydrated from history and an invocation
+   * whose active agent already finished resolves to a no-op, while a workflow node root, or an
+   * {@link LlmAgent} passed as the app's root node, rebuilds its progress from the invocation's
+   * events even when the app is not resumable.
    *
    * @param userId the user id of the session.
    * @param sessionId the session id.
@@ -690,7 +824,8 @@ public class Runner {
    * @param stateDelta optional state updates to merge into the session for this run.
    * @return the events generated while resuming, or an empty stream when there is nothing to
    *     resume.
-   * @throws IllegalStateException if the app is not resumable and its root is an agent.
+   * @throws IllegalStateException if the app is not resumable and its root is an agent rather than
+   *     a node.
    * @throws IllegalArgumentException if the invocation cannot be resolved.
    */
   @Experimental
@@ -702,28 +837,36 @@ public class Runner {
       RunConfig runConfig,
       @Nullable Map<String, Object> stateDelta) {
     checkState(
-        isResumable() || node != null,
+        isResumable() || runsOnNodePath(),
         "Resuming an invocation requires an App configured with a resumable ResumabilityConfig.");
     Flowable<Event> result =
-        Flowable.defer(() ->
-                this.sessionService
-                    .getSession(appName, userId, sessionId, Optional.empty())
-                    .switchIfEmpty(
-                        Single.defer(() -> {
-                          // Same get-or-create as a new run, as in Python.
-                          if (runConfig.autoCreateSession()) {
-                            return this.sessionService.createSession(
-                                appName, userId, (Map<String, Object>) null, sessionId);
-                          }
-                          return Single.error(
-                              new IllegalArgumentException(
-                                  String.format(
-                                      "Session not found: %s for user %s", sessionId, userId)));
-                        }))
-                    .flatMapPublisher(session ->
-                        runResumableFromSession(
-                            session, invocationId, newMessage, runConfig, stateDelta)))
-            .compose(Tracing.trace("invocation"));
+        Flowable.defer(() -> {
+              // A session service may load the session on another thread.
+              Context invocationSpanContext = Context.current();
+              return this.sessionService
+                  .getSession(appName, userId, sessionId, Optional.empty())
+                  .switchIfEmpty(
+                      Single.defer(() -> {
+                        // Same get-or-create as a new run, as in Python.
+                        if (runConfig.autoCreateSession()) {
+                          return this.sessionService.createSession(
+                              appName, userId, (Map<String, Object>) null, sessionId);
+                        }
+                        return Single.error(
+                            new IllegalArgumentException(
+                                String.format(
+                                    "Session not found: %s for user %s", sessionId, userId)));
+                      }))
+                  .flatMapPublisher(session ->
+                      // A no-op unless the root is a workflow, as in Python ADK.
+                      NodeTracing.traceTurn(
+                              node,
+                              session.id(),
+                              runResumableFromSession(
+                                  session, invocationId, newMessage, runConfig, stateDelta))
+                          .compose(Tracing.<Event>withContext(invocationSpanContext)));
+            })
+            .compose(traceInvocation());
 
     // Resuming reads session events around an append, so it shares the new run's per-session turn.
     return serializePerSession(sessionId, result);
@@ -788,73 +931,67 @@ public class Runner {
     Preconditions.checkNotNull(newMessage, "newMessage cannot be null");
     Preconditions.checkNotNull(runConfig, "runConfig cannot be null");
     // A node root rebuilds its progress from its invocation's events, so it resumes on any app.
-    if (isResumable() || node != null) {
+    if (isResumable() || runsOnNodePath()) {
       return runResumableFromSession(
           session, /* providedInvocationId= */ null, newMessage, runConfig, stateDelta);
     }
-    return runUserTurn(session, newMessage, runConfig, stateDelta, /* pausedTask= */ null);
+    return runUserTurn(session, newMessage, runConfig, stateDelta, /* waitingRun= */ null);
   }
 
   /**
    * Runs a user turn for {@code newMessage} in a new invocation; a node root joins the one a
-   * plugin's answers resolve to. When {@code pausedTask}, the latest event of a waiting task, is
-   * set, the message instead joins that task's invocation and scope as its next user turn.
+   * plugin's answers resolve to. When {@code waitingRun}, the latest event of a waiting scoped run,
+   * is set, the message instead joins that run's invocation and scope as its next user turn.
    */
   private Flowable<Event> runUserTurn(
       Session session,
       Content newMessage,
       RunConfig runConfig,
       @Nullable Map<String, Object> stateDelta,
-      @Nullable Event pausedTask) {
-    return Flowable.defer(
-            () -> {
-              Context capturedContext = Context.current();
-              BaseAgent rootAgent = this.agent;
-              String invocationId =
-                  pausedTask != null
-                      ? pausedTask.invocationId()
-                      : InvocationContext.newInvocationContextId(this.uuidProvider);
+      @Nullable Event waitingRun) {
+    return Flowable.defer(() -> {
+      Context capturedContext = Context.current();
+      BaseAgent rootAgent = routingRoot();
+      String invocationId =
+          waitingRun != null
+              ? waitingRun.invocationId()
+              : InvocationContext.newInvocationContextId(this.uuidProvider);
 
-              // Eagerly merge stateDelta into session state so onUserMessageCallback() can see it.
-              // Safe: this in-memory update is ahead of time; canonical persistence still happens
-              // when userEvent is appended in runAgentForUserEvent().
-              if (stateDelta != null && !stateDelta.isEmpty()) {
-                stateDelta.forEach((key, value) -> session.state().put(key, value));
-              }
+      InvocationContext policyContext =
+          newInvocationContextBuilder(session).invocationId(invocationId).build();
+      Content callerMessage = checkCallerMessage(policyContext, newMessage);
 
-              // Create initial context
-              InvocationContext initialContext =
-                  newInvocationContextBuilder(session)
-                      .invocationId(invocationId)
-                      .runConfig(runConfig)
-                      .userContent(newMessage)
-                      .build();
+      // Eagerly merge stateDelta into session state so onUserMessageCallback() can see it.
+      // Safe: this in-memory update is ahead of time; canonical persistence still happens
+      // when userEvent is appended in runAgentForUserEvent().
+      if (stateDelta != null && !stateDelta.isEmpty()) {
+        stateDelta.forEach((key, value) -> session.state().put(key, value));
+      }
 
-              return this.pluginManager
-                  .onUserMessageCallback(initialContext, newMessage)
-                  .compose(Tracing.<Content>withContext(capturedContext))
-                  .defaultIfEmpty(newMessage)
-                  .flatMapPublisher(content -> {
-                    InvocationContext context =
-                        resolveNodeRootContext(session, initialContext, content);
-                    return createUserMessageEvent(
-                            session,
-                            content,
-                            context,
-                            runConfig.saveInputBlobsAsArtifacts(),
-                            stateDelta,
-                            pausedTask == null ? null : pausedTask.isolationScope().orElse(null))
-                        .flatMapPublisher(userEvent ->
-                            runAgentForUserEvent(context, session, userEvent, rootAgent)
-                                .compose(Tracing.<Event>withContext(capturedContext)));
-                  })
-                  .doOnError(throwable -> runOnRunError(initialContext, throwable));
-            })
-        .doOnError(throwable -> {
-          Span span = Span.current();
-          span.setStatus(StatusCode.ERROR, "Error in runAsync Flowable execution");
-          span.recordException(throwable);
-        });
+      // Create initial context
+      InvocationContext initialContext =
+          policyContext.toBuilder().runConfig(runConfig).userContent(callerMessage).build();
+
+      return this.pluginManager
+          .onUserMessageCallback(initialContext, callerMessage)
+          .compose(Tracing.<Content>withContext(capturedContext))
+          .defaultIfEmpty(callerMessage)
+          .flatMapPublisher(content -> {
+            InvocationContext context = resolveNodeRootContext(session, initialContext, content);
+            NodeTracing.setTurnInvocationId(context);
+            return createUserMessageEvent(
+                    session,
+                    content,
+                    context,
+                    runConfig.saveInputBlobsAsArtifacts(),
+                    stateDelta,
+                    waitingRun == null ? null : waitingRun.isolationScope().orElse(null))
+                .flatMapPublisher(userEvent ->
+                    runAgentForUserEvent(context, session, userEvent, rootAgent, capturedContext)
+                        .compose(Tracing.<Event>withContext(capturedContext)));
+          })
+          .doOnError(throwable -> runOnRunError(initialContext, throwable));
+    });
   }
 
   /**
@@ -870,14 +1007,23 @@ public class Runner {
    * @param session the session to append the user message to and execute within.
    * @param userEvent the unpersisted user message event.
    * @param rootAgent the agent to be executed.
+   * @param turnContext the turn's trace context, which an async append's thread does not carry.
    * @return a stream of events generated during execution by the model/agent and plugins.
    */
   private Flowable<Event> runAgentForUserEvent(
-      InvocationContext initialContext, Session session, Event userEvent, BaseAgent rootAgent) {
+      InvocationContext initialContext,
+      Session session,
+      Event userEvent,
+      BaseAgent rootAgent,
+      Context turnContext) {
     return this.sessionService
         .appendEvent(session, userEvent)
-        .flatMapPublisher(unusedPersistedEvent ->
-            runAgentWithUpdatedSession(initialContext, session, userEvent, rootAgent));
+        .flatMapPublisher(unusedPersistedEvent -> {
+          try (Scope scope = turnContext.makeCurrent()) {
+            return runAgentWithUpdatedSession(
+                initialContext, session, userEvent, rootAgent, turnContext);
+          }
+        });
   }
 
   /**
@@ -892,10 +1038,15 @@ public class Runner {
    * @param updatedSession the session object containing the latest message.
    * @param event the event representing the user message that was just appended.
    * @param rootAgent the agent to be executed.
+   * @param capturedContext the turn's trace context, which the run restores.
    * @return a stream of events from the agent execution and subsequent plugin callbacks.
    */
   private Flowable<Event> runAgentWithUpdatedSession(
-      InvocationContext initialContext, Session updatedSession, Event event, BaseAgent rootAgent) {
+      InvocationContext initialContext,
+      Session updatedSession,
+      Event event,
+      BaseAgent rootAgent,
+      Context capturedContext) {
     BaseAgent agentToRun = this.findAgentToRun(updatedSession, rootAgent);
     // Create context with updated session for beforeRunCallback
     InvocationContext contextWithUpdatedSession =
@@ -907,12 +1058,11 @@ public class Runner {
                     updatedSession,
                     initialContext.invocationId(),
                     event.content().orElseGet(Content::fromParts)))
-            .branch(routedAgentParentBranch(updatedSession, agentToRun, rootAgent))
+            .branch(routedAgentParentBranch(updatedSession, agentToRun, rootAgent, rootOnNodePath))
             .build();
 
     // If beforeRunCallback returns content, emit it and skip agent.
     Maybe<Event> beforeRunEvent = beforeRunEventFor(contextWithUpdatedSession);
-    Context capturedContext = Context.current();
     return executeAgentPipeline(
             contextWithUpdatedSession,
             updatedSession,
@@ -934,6 +1084,8 @@ public class Runner {
       @Nullable Runnable onEachPersisted) {
     // Let BaseLlmFlow block each step until this Runner has persisted the prior step's events.
     PersistBarrier.enable(context);
+    // The last append may finish on another thread, so the work after the root keeps the turn's.
+    Context turnContext = Context.current();
 
     return beforeRunEvent
         .flatMapSingle(
@@ -942,8 +1094,12 @@ public class Runner {
         .switchIfEmpty(
             runRoot(
                 context, event -> processEvent(context, sessionToPersist, onEachPersisted, event)))
-        .concatWith(Completable.defer(() -> pluginManager.afterRunCallback(context)))
-        .concatWith(Completable.defer(() -> compactEvents(sessionToPersist)));
+        .concatWith(
+            Completable.defer(() -> pluginManager.afterRunCallback(context))
+                .compose(Tracing.withContext(turnContext)))
+        .concatWith(
+            Completable.defer(() -> compactEvents(sessionToPersist))
+                .compose(Tracing.withContext(turnContext)));
   }
 
   /**
@@ -966,7 +1122,9 @@ public class Runner {
                 .appendEvent(sessionToPersist, event)
                 // Release (or fail) BaseLlmFlow's wait for this step (see PersistBarrier).
                 .doOnSuccess(unusedEvent -> PersistBarrier.markPersisted(context, event.id()))
-                .doOnError(error -> PersistBarrier.markFailed(context, event.id(), error));
+                .doOnError(error -> PersistBarrier.markFailed(context, event.id(), error))
+                // The append may finish on another thread; the callbacks keep the event's context.
+                .compose(Tracing.<Event>withContext(Context.current()));
     return persistStep.flatMap(registeredEvent -> {
       if (onEachPersisted != null) {
         onEachPersisted.run();
@@ -978,14 +1136,57 @@ public class Runner {
     });
   }
 
-  /** Runs an agent root through its own lifecycle, and any other node root through NodeRunner. */
-  private static Flowable<Event> runRoot(
+  /**
+   * Runs the root through NodeRunner when it runs on the node path, and otherwise runs the root
+   * agent through its own lifecycle. On the node path, an agent root is the agent picked for this
+   * turn from the root agent's tree.
+   */
+  private Flowable<Event> runRoot(
       InvocationContext context, Function<Event, Single<Event>> processEvent) {
-    Node root = context.node().orElse(context.agent());
-    if (root instanceof BaseAgent agent) {
-      return agent.runAsync(context).concatMapSingle(processEvent::apply);
+    // Deferred, so the turn's span is current when the root starts, not when the chain is built.
+    return Flowable.defer(() -> {
+      NodeTracing.setTurnInvocationId(context);
+      Node root = context.node().orElse(context.agent());
+      if (root instanceof BaseAgent agent && !rootOnNodePath) {
+        return agent.runAsync(context).concatMapSingle(processEvent::apply);
+      }
+      return NodeRunner.runRoot(root, context, processEvent);
+    });
+  }
+
+  /** Adds the names of the agents in {@code agent}'s tree that set a mode to {@code names}. */
+  private static void addAgentsWithMode(BaseAgent agent, List<String> names) {
+    // Reads mode() and subAgents(), so a mock agent, whose fields are null, is safe.
+    if (agent instanceof LlmAgent llmAgent
+        && llmAgent.mode() != null
+        && llmAgent.mode().isPresent()) {
+      names.add(agent.name());
     }
-    return NodeRunner.runRoot(root, context, processEvent);
+    if (agent.subAgents() != null) {
+      agent.subAgents().forEach(subAgent -> addAgentsWithMode(subAgent, names));
+    }
+  }
+
+  /**
+   * Whether the root runs through NodeRunner: a workflow or other node does, and so does an {@link
+   * LlmAgent} passed as the app's root node.
+   */
+  private boolean runsOnNodePath() {
+    return node != null;
+  }
+
+  /**
+   * Whether an event whose author is its node's name comes from an agent node. Under a workflow or
+   * {@link LlmAgent} root, other nodes write as their workflow or agent; under another node root,
+   * they write as themselves.
+   */
+  private boolean authorMarksAgents() {
+    return node instanceof Workflow || rootLlmAgent != null;
+  }
+
+  /** Returns the agent whose tree routes each turn: the root LlmAgent node, else the root agent. */
+  private BaseAgent routingRoot() {
+    return rootLlmAgent != null ? rootLlmAgent : agent;
   }
 
   private Completable compactEvents(Session session) {
@@ -1047,8 +1248,9 @@ public class Runner {
 
   /**
    * Resumes an existing invocation when one resolves from {@code providedInvocationId} or a
-   * function response in {@code rawMessage}; otherwise a node root's plain message joins a waiting
-   * task's invocation, or a new invocation starts. Requires resumability or a workflow node root.
+   * function response in {@code rawMessage}; otherwise a plain message to a workflow node root
+   * joins a waiting scoped run's invocation, or a new invocation starts. Requires resumability or a
+   * root on the node path.
    */
   private Flowable<Event> runResumableFromSession(
       Session session,
@@ -1060,22 +1262,22 @@ public class Runner {
     Content newMessage = withUserRole(rawMessage);
     return Flowable.defer(() -> {
       // Rejected before the invocation-id fallback; defer turns the throw into an error signal.
-      if (node != null) {
+      if (runsOnNodePath()) {
         checkNoTextWithFunctionResponses(newMessage);
       }
       if (newMessage != null) {
         validateResumeMessage(
             session,
             newMessage,
-            /* requireFirstId= */ node == null || providedInvocationId != null);
+            /* requireFirstId= */ !runsOnNodePath() || providedInvocationId != null);
       }
       String resolvedInvocationId = resolveInvocationId(session, newMessage, providedInvocationId);
-      // A plain reply continues the task that waits on the user, as in ADK Kotlin.
-      Event pausedTask =
+      // A plain reply joins the scoped run that waits on the user, as in Python ADK.
+      Event waitingRun =
           newMessage != null
-                  && node != null
+                  && runsOnNodePath()
                   && functionResponseIds(newMessage).stream().allMatch(String::isEmpty)
-              ? pausedTaskEvent(session.immutableEvents()).orElse(null)
+              ? waitingScopedRunEvent(session.immutableEvents(), authorMarksAgents()).orElse(null)
               : null;
       if (resolvedInvocationId == null) {
         if (newMessage == null) {
@@ -1083,11 +1285,11 @@ public class Runner {
               new IllegalArgumentException(
                   "No new message provided and no resumable invocation to resume."));
         }
-        return runUserTurn(session, newMessage, runConfig, stateDelta, pausedTask);
+        return runUserTurn(session, newMessage, runConfig, stateDelta, waitingRun);
       }
-      if (pausedTask != null && pausedTask.invocationId().equals(resolvedInvocationId)) {
-        // A reply that names the task's invocation joins the task too.
-        return runUserTurn(session, newMessage, runConfig, stateDelta, pausedTask);
+      if (waitingRun != null && waitingRun.invocationId().equals(resolvedInvocationId)) {
+        // A reply that names the waiting run's invocation joins the run too.
+        return runUserTurn(session, newMessage, runConfig, stateDelta, waitingRun);
       }
       if (session.immutableEvents().isEmpty()) {
         // Only a wholly empty session is rejected; Python does not reject an unmatched id.
@@ -1117,8 +1319,14 @@ public class Runner {
           newMessage != null
               && !carriesFunctionResponse(newMessage)
               && findOriginalUserMessage(session, resolvedInvocationId).isPresent();
-      Content message = supersededByOriginalMessage ? null : newMessage;
-      Map<String, Object> delta = supersededByOriginalMessage && node == null ? null : stateDelta;
+      InvocationContext policyContext =
+          newInvocationContextBuilder(session).invocationId(resolvedInvocationId).build();
+      Content message =
+          supersededByOriginalMessage || newMessage == null
+              ? null
+              : checkCallerMessage(policyContext, newMessage);
+      Map<String, Object> delta =
+          supersededByOriginalMessage && !runsOnNodePath() ? null : stateDelta;
 
       // Merged eagerly so the on-user-message callback sees it.
       if (delta != null && !delta.isEmpty()) {
@@ -1127,11 +1335,11 @@ public class Runner {
 
       // For the pre-run plugin callbacks; the agent is resolved later, in runResumedAgent.
       InvocationContext initialContext =
-          newInvocationContextBuilder(session)
-              .invocationId(resolvedInvocationId)
+          policyContext.toBuilder()
               .runConfig(runConfig)
-              .userContent(userContentFor(session, resolvedInvocationId, newMessage))
+              .userContent(userContentFor(session, resolvedInvocationId, message))
               .build();
+      NodeTracing.setTurnInvocationId(initialContext);
 
       Flowable<Event> events;
       if (message != null) {
@@ -1141,8 +1349,8 @@ public class Runner {
                 .compose(Tracing.<Content>withContext(capturedContext))
                 .defaultIfEmpty(message)
                 .flatMap(content -> {
-                  // A plugin's message must not mix answers and text either.
-                  if (node != null) {
+                  // A plugin's replacement must not mix answers and text; the caller's was checked.
+                  if (runsOnNodePath() && !content.equals(message)) {
                     checkNoTextWithFunctionResponses(content);
                   }
                   // A plugin's answers must still resume the invocation this run resumes.
@@ -1164,8 +1372,10 @@ public class Runner {
                 })
                 // Persist first: an unpersisted response leaves the call looking unanswered.
                 .flatMap(userEvent -> this.sessionService.appendEvent(session, userEvent))
-                .flatMapPublisher(
-                    userEvent -> runResumedAgent(initialContext, userEvent.content().orElse(null)));
+                // Runs in the turn's context, which an async append's thread does not carry.
+                .flatMapPublisher(userEvent ->
+                    runResumedAgent(initialContext, userEvent.content().orElse(null))
+                        .compose(Tracing.<Event>withContext(capturedContext)));
       } else if (delta != null && !delta.isEmpty()) {
         // No message to carry the delta, so persist a content-less event, as Python does.
         Event stateDeltaEvent =
@@ -1180,7 +1390,9 @@ public class Runner {
             this.sessionService
                 .appendEvent(session, stateDeltaEvent)
                 .ignoreElement()
-                .andThen(runResumedAgent(initialContext, /* userContent= */ null));
+                .andThen(
+                    runResumedAgent(initialContext, /* userContent= */ null)
+                        .compose(Tracing.<Event>withContext(capturedContext)));
       } else {
         events = runResumedAgent(initialContext, /* userContent= */ null);
       }
@@ -1203,7 +1415,7 @@ public class Runner {
       InvocationContext initialContext, @Nullable Content userContent) {
     return Flowable.defer(() -> {
       Session session = initialContext.session();
-      BaseAgent rootAgent = this.agent;
+      BaseAgent rootAgent = routingRoot();
       InvocationContext rootContext =
           initialContext.toBuilder()
               .agent(rootAgent)
@@ -1211,8 +1423,10 @@ public class Runner {
               .build();
       // Rehydrate before routing, as Python does, so a root that checkpointed re-enters itself.
       rootContext.populateInvocationAgentStates();
+      // A root agent on the node path routes an answer to the agent it answers, as on a new
+      // invocation, even when the root checkpointed.
       BaseAgent resumeAgent =
-          rootContext.endOfAgents().containsKey(rootAgent.name())
+          !rootOnNodePath && rootContext.endOfAgents().containsKey(rootAgent.name())
               ? rootAgent
               : findAgentToRun(session, rootAgent);
       InvocationContext context =
@@ -1220,11 +1434,13 @@ public class Runner {
               ? rootContext
               : rootContext.toBuilder()
                   .agent(resumeAgent)
-                  .branch(resumeParentBranch(session, initialContext.invocationId(), resumeAgent))
+                  .branch(
+                      resumeParentBranch(
+                          session, initialContext.invocationId(), resumeAgent, rootOnNodePath))
                   .build();
 
-      // No-op guard: a completed invocation (its active agent already finished) is not re-run.
-      if (context.endOfAgents().getOrDefault(context.agent().name(), false)) {
+      // No-op guard: a finished invocation is not re-run; a node-path task is done when it ends.
+      if (isFinished(session, context)) {
         return Flowable.<Event>empty();
       }
 
@@ -1239,10 +1455,11 @@ public class Runner {
    * Branch to seed a new invocation with so a routed sub-agent runs where it ran before, or {@code
    * null} when {@code agentToRun} is the root. A function response restores the branch of the call
    * it answers, since a Java agent's branch depends on the transfer path that reached it; other
-   * routing restores the agent's latest branch, as Python does.
+   * routing restores the agent's latest branch, as Python does. With {@code keepsOwnBranch}, the
+   * agent runs as a node, which adds no segment of its own, so its own segment stays.
    */
   private static @Nullable String routedAgentParentBranch(
-      Session session, BaseAgent agentToRun, BaseAgent rootAgent) {
+      Session session, BaseAgent agentToRun, BaseAgent rootAgent, boolean keepsOwnBranch) {
     if (agentToRun.equals(rootAgent)) {
       return null;
     }
@@ -1251,20 +1468,25 @@ public class Runner {
     if (answeredCall.isPresent()) {
       String ownSuffix = sequentialBranchSuffix(agentToRun, answeredCall.get().author());
       if (ownSuffix != null) {
-        return parentBranch(answeredCall.get().branch().orElse(null), ownSuffix);
+        return seedBranch(
+            answeredCall.get().branch().orElse(null), ownSuffix, agentToRun, keepsOwnBranch);
       }
     }
-    return resumeParentBranch(session, /* invocationId= */ null, agentToRun);
+    return resumeParentBranch(session, /* invocationId= */ null, agentToRun, keepsOwnBranch);
   }
 
   /**
    * Branch to seed a context with so {@code resumeAgent} runs under the branch it last ran on: the
    * parent branch of the newest event by {@code resumeAgent}, or by an agent it reaches through
    * SequentialAgents, with a non-empty branch. A non-null {@code invocationId} limits the search to
-   * that invocation; {@code null} is returned for the root branch.
+   * that invocation; {@code null} is returned for the root branch. With {@code keepsOwnBranch}, the
+   * agent's own segment stays, as in {@link #routedAgentParentBranch}.
    */
   private static @Nullable String resumeParentBranch(
-      Session session, @Nullable String invocationId, BaseAgent resumeAgent) {
+      Session session,
+      @Nullable String invocationId,
+      BaseAgent resumeAgent,
+      boolean keepsOwnBranch) {
     ImmutableList<Event> events = session.immutableEvents();
     for (int i = events.size() - 1; i >= 0; i--) {
       Event event = events.get(i);
@@ -1272,11 +1494,27 @@ public class Runner {
           && event.branch().filter(branch -> !branch.isEmpty()).isPresent()) {
         String ownSuffix = sequentialBranchSuffix(resumeAgent, event.author());
         if (ownSuffix != null) {
-          return parentBranch(event.branch().get(), ownSuffix);
+          return seedBranch(event.branch().get(), ownSuffix, resumeAgent, keepsOwnBranch);
         }
       }
     }
     return null;
+  }
+
+  /**
+   * Returns the branch to seed {@code agent} with from {@code branch}, the branch of an event that
+   * {@code agent} or a step it reaches through SequentialAgents wrote, where {@code ownSuffix} is
+   * the agent's segment and the steps' segments. Only {@code keepsOwnBranch} keeps the agent's own.
+   */
+  private static @Nullable String seedBranch(
+      @Nullable String branch, String ownSuffix, BaseAgent agent, boolean keepsOwnBranch) {
+    if (!keepsOwnBranch) {
+      return parentBranch(branch, ownSuffix);
+    }
+    if (ownSuffix.equals(agent.name())) {
+      return emptyToNull(branch);
+    }
+    return parentBranch(branch, ownSuffix.substring(agent.name().length() + 1));
   }
 
   /**
@@ -1317,8 +1555,8 @@ public class Runner {
   /**
    * Resolves which invocation a request targets: the invocation that issued the function call
    * matching {@code newMessage}'s function response, else the caller-supplied {@code invocationId}.
-   * Returns {@code null} when neither applies: the message joins a waiting task's invocation, if a
-   * task waits under a node root, or else starts a new invocation.
+   * Returns {@code null} when neither applies: the message joins a waiting scoped run's invocation,
+   * if a run waits under a node root, or else starts a new invocation.
    */
   private static @Nullable String resolveInvocationId(
       Session session, @Nullable Content newMessage, @Nullable String invocationId) {
@@ -1331,64 +1569,88 @@ public class Runner {
   }
 
   /**
-   * Returns the latest event of a task that waits on the user and did not end since. A task ends
-   * with its own successful {@code finish_task}, an answer to its delegating call, or, as in Python
-   * ADK, an execution error that no later content of its run follows. An end closes only the events
-   * before it and the rest of its invocation, since a task node's scope repeats in each invocation.
+   * Returns the latest event of a scoped run that waits on the user and did not end since, as in
+   * Python ADK. A run ends with its successful {@code finish_task}, an answer to its delegating
+   * call, a result that no later content of the run follows, or, unlike Python and also for a task,
+   * a later result of a node above it. Unlike Python, a run outside a task's scope waits only while
+   * its latest event does ({@link #waitsOnUser}).
    */
-  private static Optional<Event> pausedTaskEvent(List<Event> events) {
-    Set<String> callIds = new HashSet<>();
-    events.forEach(
-        event -> event.functionCalls().forEach(call -> call.id().ifPresent(callIds::add)));
-    Map<String, Integer> lastEndIndex = new HashMap<>();
-    Map<String, Integer> lastErrorIndex = new HashMap<>();
-    for (int i = 0; i < events.size(); i++) {
-      Event event = events.get(i);
-      // A delegated task whose call is answered ended, such as after a handoff to a chat agent.
-      for (FunctionResponse response : event.functionResponses()) {
-        int index = i;
-        response
-            .id()
-            .filter(callIds::contains)
-            .ifPresent(id -> lastEndIndex.merge(id, index, Math::max));
-      }
-      if (event.isolationScope().isEmpty()) {
+  private static Optional<Event> waitingScopedRunEvent(
+      List<Event> events, boolean authorMarksAgents) {
+    // A delegated task's scope is its call's ID, and its run is in the call's invocation.
+    Map<String, String> callInvocations = new HashMap<>();
+    Set<ScopedRun> finished = new HashSet<>();
+    Set<ScopedRun> endedWithResult = new HashSet<>();
+    for (Event event : events) {
+      if (event.actions().compaction().isPresent()) {
         continue;
       }
-      String scope = event.isolationScope().get();
-      Integer errorIndex = lastErrorIndex.get(scope);
-      if (LlmAgent.finishesTask(event)) {
-        lastEndIndex.put(scope, i);
-      } else if (LlmAgent.endsTaskWithError(event)) {
-        lastErrorIndex.put(scope, i);
-      } else if (errorIndex != null
-          && event.content().isPresent()
-          && !event.partial().orElse(false)
-          && Objects.equals(event.invocationId(), events.get(errorIndex).invocationId())) {
-        // The run went on after the error, as after a retry.
-        lastErrorIndex.remove(scope);
-      }
-    }
-    lastErrorIndex.forEach((scope, errorIndex) -> lastEndIndex.merge(scope, errorIndex, Math::max));
-    for (int i = events.size() - 1; i >= 0; i--) {
-      Event event = events.get(i);
-      Optional<String> scope =
-          event
-              .isolationScope()
-              .filter(s -> !s.isEmpty())
-              .filter(s -> isTaskScope(event, s, callIds));
+      // A delegated task whose call is answered ended, such as after a handoff to a chat agent.
+      event.functionResponses().stream()
+          .flatMap(response -> response.id().stream())
+          .filter(callInvocations::containsKey)
+          .forEach(id -> finished.add(new ScopedRun(id, callInvocations.get(id))));
+      event
+          .functionCalls()
+          .forEach(
+              call -> call.id().ifPresent(id -> callInvocations.put(id, event.invocationId())));
+      Optional<String> scope = event.isolationScope().filter(s -> !s.isEmpty());
       if (scope.isEmpty()) {
         continue;
       }
-      Integer endIndex = lastEndIndex.get(scope.get());
-      if (endIndex == null
-          || (i > endIndex
-              && !Objects.equals(event.invocationId(), events.get(endIndex).invocationId()))) {
-        return Optional.of(event);
+      ScopedRun run = new ScopedRun(scope.get(), event.invocationId());
+      if (LlmAgent.finishesTask(event)) {
+        finished.add(run);
+      } else if (endsRunWithResult(event)) {
+        endedWithResult.add(run);
+      } else if (continuesRun(event)) {
+        // The run went on after its result, as after a retry.
+        endedWithResult.remove(run);
+      }
+    }
+    // By invocation and node path, whether the node's latest event after the current one ends it.
+    Map<String, Map<String, Boolean>> nodesEnded = new HashMap<>();
+    Set<ScopedRun> notWaiting = new HashSet<>();
+    for (int i = events.size() - 1; i >= 0; i--) {
+      Event event = events.get(i);
+      // An event outside any invocation, such as one a caller stored, belongs to no run to join.
+      if (event.actions().compaction().isPresent() || isNullOrEmpty(event.invocationId())) {
+        continue;
+      }
+      String path = event.nodeInfo().map(NodeInfo::path).orElse("");
+      Map<String, Boolean> ended =
+          nodesEnded.computeIfAbsent(event.invocationId(), id -> new HashMap<>());
+      Optional<String> scope = event.isolationScope().filter(s -> !s.isEmpty());
+      // Only the run's own content, waits and results show whether it still waits.
+      if (scope.isPresent()
+          && !Objects.equals(event.author(), Role.USER)
+          && (continuesRun(event) || endsRunWithResult(event))) {
+        ScopedRun run = new ScopedRun(scope.get(), event.invocationId());
+        if (!finished.contains(run)
+            && !endedWithResult.contains(run)
+            && !notWaiting.contains(run)
+            && !endedAbove(path, ended)) {
+          if (isTaskScope(event, scope.get(), callInvocations.keySet())
+              || waitsOnUser(event, authorMarksAgents)) {
+            return Optional.of(event);
+          }
+          notWaiting.add(run);
+        }
+      }
+      if (!path.isEmpty() && !ended.containsKey(path)) {
+        // A node's error leaves the runs under it open, since a retry or a resume runs it again.
+        if (endsRunWithResult(event) && !LlmAgent.endsTaskWithError(event)) {
+          ended.put(path, true);
+        } else if (continuesRun(event)) {
+          ended.put(path, false);
+        }
       }
     }
     return Optional.empty();
   }
+
+  /** A scoped run: the events of one isolation scope in one invocation. */
+  private record ScopedRun(String scope, @Nullable String invocationId) {}
 
   /**
    * Returns whether {@code scope} is that of a task run {@code event} belongs to: a task node's
@@ -1401,6 +1663,61 @@ public class Runner {
     }
     return callIds.contains(scope)
         && event.nodeInfo().flatMap(NodeInfo::runId).filter(scope::equals).isPresent();
+  }
+
+  /**
+   * Returns whether {@code event} leaves its run waiting on the user: a long-running call, or, when
+   * {@code authorMarksAgents}, a reply from an agent node, which writes as itself where other nodes
+   * write as their workflow or agent.
+   */
+  private static boolean waitsOnUser(Event event, boolean authorMarksAgents) {
+    if (event.hasPendingLongRunningToolCall()) {
+      return true;
+    }
+    return authorMarksAgents
+        && event.content().isPresent()
+        && !event.partial().orElse(false)
+        && event.functionCalls().isEmpty()
+        && event.functionResponses().isEmpty()
+        && event
+            .nodeInfo()
+            .flatMap(NodeInfo::name)
+            .filter(n -> n.equals(event.author()))
+            .isPresent();
+  }
+
+  /** Returns whether a node above the one at {@code path} has ended, as {@code nodesEnded} says. */
+  private static boolean endedAbove(String path, Map<String, Boolean> nodesEnded) {
+    for (int slash = path.lastIndexOf('/'); slash > 0; slash = path.lastIndexOf('/', slash - 1)) {
+      if (nodesEnded.getOrDefault(path.substring(0, slash), false)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Returns whether {@code event} shows its node still running: new content, a wait or an error.
+   */
+  private static boolean continuesRun(Event event) {
+    return (event.content().isPresent() && !event.partial().orElse(false))
+        || event.hasPendingLongRunningToolCall()
+        || event.errorCode().isPresent();
+  }
+
+  /**
+   * Returns whether {@code event} ends its scoped run with a result, as in Python ADK: an output, a
+   * route, a message used as output, or an execution error, but not a wait on the user.
+   */
+  private static boolean endsRunWithResult(Event event) {
+    if (event.partial().orElse(false) || event.hasPendingLongRunningToolCall()) {
+      return false;
+    }
+    return event.output().isPresent()
+        || event.actions().route().isPresent()
+        || (event.content().isPresent()
+            && event.nodeInfo().map(NodeInfo::messageAsOutput).orElse(false))
+        || LlmAgent.endsTaskWithError(event);
   }
 
   /**
@@ -1444,9 +1761,9 @@ public class Runner {
   }
 
   /**
-   * Rejects a message for a node root if the message mixes text with function responses that carry
-   * an id: the responses resume an existing invocation, while the text starts a new one. Python's
-   * node path rejects such a message too; its agent path accepts it.
+   * Rejects a message for a root on the node path if it mixes text with function responses that
+   * carry an id: the responses resume an existing invocation, while the text starts a new one.
+   * Python's node path rejects such a message too; its agent path accepts it.
    *
    * @throws IllegalArgumentException if {@code message} mixes them.
    */
@@ -1476,7 +1793,7 @@ public class Runner {
    */
   private InvocationContext resolveNodeRootContext(
       Session session, InvocationContext context, Content message) {
-    if (node == null) {
+    if (!runsOnNodePath()) {
       return context;
     }
     checkNoTextWithFunctionResponses(message);
@@ -1568,8 +1885,20 @@ public class Runner {
   }
 
   /**
+   * Returns the caller's {@code message} as the file URI policy admits it. Checked before the
+   * user-message plugins and storage, as A2A input is, so what a plugin adds is app content and a
+   * refused URI never enters the session.
+   */
+  private static Content checkCallerMessage(InvocationContext context, Content message) {
+    return FileUris.filterCallerContent(context, message)
+        .orElseThrow(() ->
+            new IllegalArgumentException(
+                "The new message has no parts left once disallowed file URIs are dropped."));
+  }
+
+  /**
    * Returns the user content for a run of {@code invocationId}: {@code message}, or the message
-   * that started the invocation when there is none. As in Python, a workflow node root also gets
+   * that started the invocation when there is none. As in Python, a root on the node path also gets
    * that message when {@code message} answers calls.
    *
    * @throws IllegalArgumentException if there is no message and the invocation has no user message
@@ -1578,7 +1907,7 @@ public class Runner {
     if (message == null) {
       return originalUserMessage(session, invocationId);
     }
-    if (node != null && carriesFunctionResponse(message)) {
+    if (runsOnNodePath() && carriesFunctionResponse(message)) {
       return findOriginalUserMessage(session, invocationId).orElse(message);
     }
     return message;
@@ -1635,19 +1964,22 @@ public class Runner {
         runConfigBuilder.inputAudioTranscription(AudioTranscriptionConfig.builder().build());
       }
     }
-    BaseAgent agentToRun = findAgentToRun(session, this.agent);
+    // A live run takes the classic flow, so it routes as that flow does.
+    BaseAgent agentToRun = findAgentToRun(session, this.agent, /* asNode= */ false);
     InvocationContext.Builder builder =
         newInvocationContextBuilder(session, agentToRun)
             .runConfig(runConfigBuilder.build())
             .userContent(Content.fromParts())
             .liveRequestQueue(liveRequestQueue)
-            .branch(routedAgentParentBranch(session, agentToRun, this.agent));
+            .branch(
+                routedAgentParentBranch(
+                    session, agentToRun, this.agent, /* keepsOwnBranch= */ false));
 
     return builder.build();
   }
 
   private InvocationContext.Builder newInvocationContextBuilder(Session session) {
-    return newInvocationContextBuilder(session, this.findAgentToRun(session, this.agent));
+    return newInvocationContextBuilder(session, this.findAgentToRun(session, routingRoot()));
   }
 
   /** Overload for callers that already resolved the agent, so the walk is not repeated. */
@@ -1660,12 +1992,15 @@ public class Runner {
         .session(session)
         .eventsCompactionConfig(this.eventsCompactionConfig)
         .contextCacheConfig(this.contextCacheConfig)
+        .fileUriPolicy(this.fileUriPolicy)
         .resumabilityConfig(this.resumabilityConfig)
         .scheduler(this.scheduler)
         .instantSource(this.instantSource)
         .uuidProvider(this.uuidProvider)
         .agent(agent)
-        .node(node);
+        // Under a root LlmAgent node, the agent picked from its tree runs in place of the node.
+        .node(rootOnNodePath ? null : node)
+        .rootAgentNode(rootLlmAgent);
   }
 
   /**
@@ -1679,7 +2014,7 @@ public class Runner {
    */
   public Flowable<Event> runLive(
       Session session, LiveRequestQueue liveRequestQueue, RunConfig runConfig) {
-    return runLiveImpl(session, liveRequestQueue, runConfig).compose(Tracing.trace("invocation"));
+    return runLiveImpl(session, liveRequestQueue, runConfig).compose(traceInvocation());
   }
 
   /**
@@ -1710,7 +2045,7 @@ public class Runner {
                     }))
                 .flatMapPublisher(
                     session -> this.runLiveImpl(session, liveRequestQueue, runConfig)))
-        .compose(Tracing.trace("invocation"));
+        .compose(traceInvocation());
   }
 
   /**
@@ -1761,12 +2096,7 @@ public class Runner {
       PersistBarrier.enable(invocationContext);
       return invocationContextSingle
           .flatMapPublisher(context -> runLiveWithPluginCallbacks(context, capturedContext))
-          .doOnError(throwable -> {
-            Span span = Span.current();
-            span.setStatus(StatusCode.ERROR, "Error in runLive Flowable execution");
-            span.recordException(throwable);
-            runOnRunError(invocationContext, throwable);
-          })
+          .doOnError(throwable -> runOnRunError(invocationContext, throwable))
           .compose(Tracing.<Event>withContext(capturedContext));
     });
   }
@@ -1798,7 +2128,8 @@ public class Runner {
                     .concatMapSingle(event ->
                         processEvent(
                             context, context.session(), /* onEachPersisted= */ null, event))))
-        .concatWith(afterRun)
+        // The agent's span is still current when it ends, so afterRun restores invocation's.
+        .concatWith(afterRun.compose(Tracing.withContext(capturedContext)))
         .doOnCancel(() -> cancelled.set(true))
         // Live runs usually end when the caller cancels the stream. As in ADK Python,
         // afterRun still runs on cancellation, after the agent has stopped.
@@ -1816,6 +2147,32 @@ public class Runner {
                         });
           }
         });
+  }
+
+  /** Returns whether {@code event} records an error and carries no content. */
+  private static boolean isContentlessError(Event event) {
+    return event.errorCode().isPresent()
+        && event.content().flatMap(Content::parts).map(List::isEmpty).orElse(true);
+  }
+
+  /**
+   * Returns the agent that {@code event} transfers to if it is a transfer target of the event's
+   * author and can be routed to. This ensures a transfer the workflow rejected routes nowhere.
+   */
+  private Optional<BaseAgent> transferTargetOf(Event event, BaseAgent rootAgent) {
+    Optional<String> targetName = event.actions().transferToAgent();
+    if (targetName.isEmpty()) {
+      return Optional.empty();
+    }
+    return rootAgent
+        .findAgent(event.author())
+        .filter(LlmAgent.class::isInstance)
+        .flatMap(source ->
+            ((LlmAgent) source)
+                .transferTargets().stream()
+                    .filter(target -> target.name().equals(targetName.get()))
+                    .findFirst())
+        .filter(this::isTransferableAcrossAgentTree);
   }
 
   /**
@@ -1854,9 +2211,72 @@ public class Runner {
     return resumabilityConfig != null && resumabilityConfig.isPlainTextContinuationAutoResume();
   }
 
+  /** Returns whether {@code agent} is a task agent under a root agent that runs as a node. */
+  private boolean isTaskOnNodePath(BaseAgent agent) {
+    return rootOnNodePath && agent instanceof LlmAgent llmAgent && llmAgent.hasMode(AgentMode.TASK);
+  }
+
+  /**
+   * Returns whether {@code context}'s invocation is done: a task on the node path once it ends, any
+   * other root on the node path never, as it rebuilds its progress, and other agents once they end.
+   */
+  private boolean isFinished(Session session, InvocationContext context) {
+    if (isTaskOnNodePath(context.agent())) {
+      return taskFinishedOrFailed(session, context.invocationId(), context.agent());
+    }
+    return !rootOnNodePath && context.endOfAgents().getOrDefault(context.agent().name(), false);
+  }
+
+  /**
+   * Returns whether {@code agent}'s task in {@code invocationId} finished with a successful {@code
+   * finish_task} or failed with an execution error that no later content of its run follows.
+   */
+  private static boolean taskFinishedOrFailed(
+      Session session, String invocationId, BaseAgent agent) {
+    // Without a finish_task, the task failed only if its latest content is an execution error.
+    boolean endedWithError = false;
+    for (Event event : session.immutableEvents()) {
+      if (!agent.name().equals(event.author()) || !invocationId.equals(event.invocationId())) {
+        continue;
+      }
+      if (LlmAgent.finishesTask(event)) {
+        return true;
+      }
+      if (LlmAgent.endsTaskWithError(event)) {
+        endedWithError = true;
+      } else if (event.content().isPresent() && !event.partial().orElse(false)) {
+        // The run went on after the error, as after a retry.
+        endedWithError = false;
+      }
+    }
+    return endedWithError;
+  }
+
+  /**
+   * Returns the agent that called the outermost task or single-turn agent that {@code agent} runs
+   * inside, or {@code agent} when there is none. That caller resumes the run, as in Python's {@code
+   * _resolve_task_delegator}.
+   */
+  private static BaseAgent taskDelegator(BaseAgent agent, BaseAgent rootAgent) {
+    BaseAgent delegator = agent;
+    for (BaseAgent current = agent;
+        !current.equals(rootAgent) && current.parentAgent() != null;
+        current = current.parentAgent()) {
+      if (LlmAgent.runsAsTool(current)) {
+        delegator = current.parentAgent();
+      }
+    }
+    return delegator;
+  }
+
   /** Returns the agent that should handle the next request based on session history. */
   private BaseAgent findAgentToRun(Session session, BaseAgent rootAgent) {
-    if (node != null) {
+    return findAgentToRun(session, rootAgent, rootOnNodePath);
+  }
+
+  /** As above, routing as a root agent that runs as a node does when {@code asNode}. */
+  private BaseAgent findAgentToRun(Session session, BaseAgent rootAgent, boolean asNode) {
+    if (node != null && !rootOnNodePath) {
       // A node root has no agent tree to pick a sub-agent from, so it always runs itself.
       return rootAgent;
     }
@@ -1869,6 +2289,15 @@ public class Runner {
             .flatMap(event -> rootAgent.findAgent(event.author()));
     if (functionCallAuthor.isPresent()) {
       BaseAgent author = functionCallAuthor.get();
+      if (asNode) {
+        BaseAgent delegator = taskDelegator(author, rootAgent);
+        // A resumable workflow agent, or a legacy sequence, stopped before its later steps, so it
+        // takes the answer; a non-resumable one ran them, so only the delegator goes on.
+        if (isResumable()) {
+          return topmostWorkflowAgentAncestor(delegator);
+        }
+        return isLegacyResumability() ? topmostSequentialAncestor(delegator) : delegator;
+      }
       if (isLegacyResumability()) {
         return topmostSequentialAncestor(author);
       }
@@ -1892,6 +2321,18 @@ public class Runner {
         continue;
       }
 
+      if (asNode) {
+        // A failed node's error event is not a reply and may carry its parent's author.
+        if (isContentlessError(event)) {
+          continue;
+        }
+        // The target of a transfer owns the turn until it replies, as in Python.
+        Optional<BaseAgent> target = transferTargetOf(event, rootAgent);
+        if (target.isPresent()) {
+          return target.get();
+        }
+      }
+
       if (author.equals(rootAgent.name())) {
         return rootAgent;
       }
@@ -1903,11 +2344,30 @@ public class Runner {
       }
 
       if (this.isTransferableAcrossAgentTree(agent.get())) {
-        return agent.get();
+        return asNode ? taskDelegator(agent.get(), rootAgent) : agent.get();
       }
     }
 
     return rootAgent;
+  }
+
+  /**
+   * Returns the outermost workflow agent ({@link SequentialAgent}, {@link LoopAgent} or {@link
+   * ParallelAgent}) above {@code agent}, also past {@link LlmAgent} steps that handed off to it, or
+   * {@code agent} if there is none below the root.
+   */
+  private static BaseAgent topmostWorkflowAgentAncestor(BaseAgent agent) {
+    BaseAgent result = agent;
+    for (BaseAgent parent = agent.parentAgent();
+        parent != null && parent.parentAgent() != null;
+        parent = parent.parentAgent()) {
+      if (parent instanceof SequentialAgent
+          || parent instanceof LoopAgent
+          || parent instanceof ParallelAgent) {
+        result = parent;
+      }
+    }
+    return result;
   }
 
   /**
@@ -1967,6 +2427,26 @@ public class Runner {
         summarizer,
         config.tokenThreshold(),
         config.eventRetentionSize());
+  }
+
+  /**
+   * Returns {@code policy} also admitting each session's own artifacts when {@code artifactService}
+   * stores them in a GCS bucket, where the model reads them back.
+   */
+  private static FileUriPolicy withOwnArtifacts(
+      FileUriPolicy policy, @Nullable BaseArtifactService artifactService) {
+    Optional<String> bucket =
+        artifactService == null ? Optional.empty() : artifactService.gcsBucketName();
+    if (bucket.isEmpty()) {
+      return policy;
+    }
+    try {
+      return policy.withOwnArtifacts(bucket.get());
+    } catch (IllegalArgumentException e) {
+      // Not a bucket name the policy can match, so no artifact is admitted through it.
+      logger.warn("The artifact service's GCS bucket name is not valid; admitting no artifacts.");
+      return policy;
+    }
   }
 
   // TODO: run statelessly

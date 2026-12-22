@@ -1,11 +1,12 @@
 <?xml version='1.0' encoding='utf-8'?>
+<!-- Author: Sandeep Belgavi, Date: 2026-12-08 -->
 <project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
   <modelVersion>4.0.0</modelVersion>
 
   <parent>
     <groupId>com.google.adk</groupId>
     <artifactId>google-adk-parent</artifactId>
-    <version>1.16.1-SNAPSHOT</version><!-- {x-version-update:google-adk:current} -->
+    <version>2.0.1-SNAPSHOT</version><!-- {x-version-update:google-adk:current} -->
   </parent>
 
   <artifactId>google-adk-a2a</artifactId>
@@ -183,6 +184,12 @@
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-surefire-plugin</artifactId>
         <version>3.2.5</version>
+        <configuration>
+          <!-- Lets tests that use RecordingLogs.rule() check what is logged. -->
+          <systemPropertyVariables>
+            <slf4j.provider>com.google.adk.a2a.converters.RecordingLogs</slf4j.provider>
+          </systemPropertyVariables>
+        </configuration>
       </plugin>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>

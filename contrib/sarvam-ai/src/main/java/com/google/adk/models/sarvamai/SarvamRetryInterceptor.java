@@ -29,7 +29,7 @@ import org.slf4j.LoggerFactory;
  *
  * @author Sandeep Belgavi
  */
-final class SarvamRetryInterceptor implements Interceptor {
+public final class SarvamRetryInterceptor implements Interceptor {
 
   private static final Logger logger = LoggerFactory.getLogger(SarvamRetryInterceptor.class);
   private static final long BASE_DELAY_MS = 500;

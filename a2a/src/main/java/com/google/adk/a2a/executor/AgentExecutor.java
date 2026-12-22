@@ -17,7 +17,6 @@ package com.google.adk.a2a.executor;
 
 import static java.util.Objects.requireNonNull;
 
-import com.google.adk.a2a.converters.DisallowedFileUriException;
 import com.google.adk.a2a.converters.EventConverter;
 import com.google.adk.a2a.converters.PartConverter;
 import com.google.adk.agents.BaseAgent;
@@ -26,6 +25,7 @@ import com.google.adk.apps.App;
 import com.google.adk.artifacts.BaseArtifactService;
 import com.google.adk.events.Event;
 import com.google.adk.memory.BaseMemoryService;
+import com.google.adk.models.DisallowedFileUriException;
 import com.google.adk.plugins.Plugin;
 import com.google.adk.runner.Runner;
 import com.google.adk.sessions.BaseSessionService;
@@ -109,6 +109,10 @@ public class AgentExecutor implements io.a2a.server.agentexecution.AgentExecutor
             .plugins(plugins);
     if (app != null) {
       this.runnerBuilder.app(app);
+    }
+    // The policy that admits a caller's file URIs must also let them through to the model.
+    if (agentExecutorConfig.fileUriPolicy() != null) {
+      this.runnerBuilder.fileUriPolicy(agentExecutorConfig.fileUriPolicy());
     }
     // Build once to validate the runner and read the resolved appName (which may come from App).
     this.appName = runnerBuilder.build().appName();

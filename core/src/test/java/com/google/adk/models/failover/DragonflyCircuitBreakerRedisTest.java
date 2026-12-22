@@ -43,6 +43,7 @@ class DragonflyCircuitBreakerRedisTest {
   void cleanup() {
     try (Jedis jedis = redis()) {
       jedis.del(keys.toArray(String[]::new));
+      jedis.del(DragonflyCircuitBreaker.transitionKeys(model).toArray(String[]::new));
     }
   }
 
@@ -54,6 +55,47 @@ class DragonflyCircuitBreakerRedisTest {
   private double now(Jedis jedis) {
     List<String> time = jedis.time();
     return Double.parseDouble(time.get(0)) + Double.parseDouble(time.get(1)) / 1_000_000;
+  }
+
+  @Test
+  void retainsSeparateTransitionsAndPrunesEachEntryAfterSevenDays() {
+    List<String> transitions = DragonflyCircuitBreaker.transitionKeys(model);
+    openCircuit();
+    breaker.onSuccess(model, "probe-1");
+    breaker.onSuccess(model, "probe-2");
+    assertEquals(1, breaker.openTimestamps(model).size());
+    assertEquals(1, breaker.closeTimestamps(model).size());
+    try (Jedis jedis = redis()) {
+      double now = now(jedis);
+      for (String key : transitions) {
+        String member = jedis.zrange(key, 0, -1).iterator().next();
+        assertTrue(
+            member.matches(
+                "\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}\\.\\d{6} IST \\(\\+05:30\\) \\| .+"),
+            member);
+        jedis.zadd(key, now - 604801, "expired");
+        jedis.zadd(key, now - 604790, "recent");
+        assertTrue(jedis.ttl(key) > 0 && jedis.ttl(key) <= 604800);
+      }
+    }
+    // Reads prune both histories, preserving still-valid entries independently of new events.
+    assertEquals(2, breaker.openTimestamps(model).size());
+    assertEquals(2, breaker.closeTimestamps(model).size());
+    try (Jedis jedis = redis()) {
+      for (String key : transitions) {
+        assertNull(jedis.zscore(key, "expired"));
+        assertNotNull(jedis.zscore(key, "recent"));
+        jedis.zadd(key, now(jedis) - 604801, "expired-on-write");
+      }
+    }
+    breaker.onSuccess(model, "ordinary-success");
+    try (Jedis jedis = redis()) {
+      for (String key : transitions) {
+        assertNull(jedis.zscore(key, "expired-on-write"));
+        assertEquals(2, jedis.zcard(key));
+      }
+      assertEquals(-1, jedis.ttl(keys.get(2)));
+    }
   }
 
   @Test
@@ -242,6 +284,7 @@ class DragonflyCircuitBreakerRedisTest {
       io.reactivex.rxjava3.plugins.RxJavaPlugins.reset();
       try (Jedis jedis = redis()) {
         jedis.del(DragonflyCircuitBreaker.keys(fallbackName).toArray(String[]::new));
+        jedis.del(DragonflyCircuitBreaker.transitionKeys(fallbackName).toArray(String[]::new));
       }
     }
   }
@@ -349,6 +392,7 @@ class DragonflyCircuitBreakerRedisTest {
     } finally {
       try (Jedis jedis = redis()) {
         jedis.del(DragonflyCircuitBreaker.keys(fallbackName).toArray(String[]::new));
+        jedis.del(DragonflyCircuitBreaker.transitionKeys(fallbackName).toArray(String[]::new));
       }
     }
   }

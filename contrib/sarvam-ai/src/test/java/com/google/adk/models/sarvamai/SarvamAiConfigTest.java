@@ -111,6 +111,33 @@ class SarvamAiConfigTest {
   }
 
   @Test
+  void builder_ttsTemperatureIsIndependentOfChatTemperature() {
+    var config =
+        SarvamAiConfig.builder().apiKey("key").temperature(1.0).ttsTemperature(0.6).build();
+    assertThat(config.ttsTemperature().getAsDouble()).isEqualTo(0.6);
+    assertThat(config.temperature().getAsDouble()).isEqualTo(1.0);
+    assertThat(SarvamAiConfig.builder().apiKey("key").build().ttsTemperature().isEmpty()).isTrue();
+    for (double invalid : new double[] {-1, Double.NaN, Double.POSITIVE_INFINITY}) {
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> SarvamAiConfig.builder().apiKey("key").ttsTemperature(invalid));
+    }
+  }
+
+  @Test
+  void normalizeLanguageCode_handlesLocalesAndAutoDetect() {
+    assertThat(SarvamAiConfig.normalizeLanguageCode(null)).isNull();
+    assertThat(SarvamAiConfig.normalizeLanguageCode("   ")).isNull();
+    assertThat(SarvamAiConfig.normalizeLanguageCode("auto")).isNull();
+    assertThat(SarvamAiConfig.normalizeLanguageCode("AUTO")).isNull();
+    assertThat(SarvamAiConfig.normalizeLanguageCode("-IN")).isNull();
+    assertThat(SarvamAiConfig.normalizeLanguageCode("hi")).isEqualTo("hi-IN");
+    assertThat(SarvamAiConfig.normalizeLanguageCode("en_in")).isEqualTo("en-IN");
+    assertThat(SarvamAiConfig.normalizeLanguageCode("or")).isEqualTo("od-IN");
+    assertThat(SarvamAiConfig.normalizeLanguageCode("mai-IN")).isEqualTo("mai-IN");
+  }
+
+  @Test
   void builder_maxRetriesDefault() {
     SarvamAiConfig config = SarvamAiConfig.builder().apiKey("key").build();
     assertThat(config.maxRetries()).isEqualTo(SarvamAiConfig.DEFAULT_MAX_RETRIES);

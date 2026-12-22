@@ -25,13 +25,14 @@ import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.Context;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
-import com.google.adk.annotations.Experimental;
 import com.google.adk.events.Event;
 import com.google.adk.sessions.State;
 import com.google.adk.sessions.StateSchemaException;
+import com.google.common.base.Splitter;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.primitives.Ints;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.genai.types.Schema;
 import java.util.Collection;
@@ -54,7 +55,6 @@ import org.jspecify.annotations.Nullable;
  * output, interrupt IDs and child run IDs are safe to update from several threads, since children
  * that a node runs itself may start and finish on other threads.
  */
-@Experimental
 public final class NodeExecutionState {
 
   private static final OutputState NO_OUTPUT = new OutputState(OutputStatus.NONE, null);
@@ -92,10 +92,14 @@ public final class NodeExecutionState {
   private @Nullable ImmutableList<Route> selectedRoutes;
   private boolean routesEmitted;
   private boolean replay;
+  // Set when the run ends because a child waits for input, such as a task that asked the user.
+  private volatile boolean waitsOnChild;
   private @Nullable Exception failure;
   private @Nullable String failureNodePath;
   private @Nullable ImmutableMap<String, ResumeScan.RecoveredNode> recoveredChildren;
   private final AtomicReference<FunctionNode.@Nullable BodyRun> bodyRun = new AtomicReference<>();
+  // The trace context this run's children start in: its span's, once the span opens.
+  private volatile NodeTracing.TraceContext traceContext = NodeTracing.TraceContext.current();
 
   private NodeExecutionState(Builder builder) {
     checkState(builder.node != null, "A node state needs a node.");
@@ -114,7 +118,7 @@ public final class NodeExecutionState {
                 : parentState == null ? null : parentState.scope);
     this.nodePath =
         NodeRunner.appendSegment(
-            parentState == null ? null : parentState.nodePath,
+            parentState == null ? builder.basePath : parentState.nodePath,
             node.name(),
             runId,
             /* separator= */ '/');
@@ -149,13 +153,16 @@ public final class NodeExecutionState {
         turnRecords == null ? ConcurrentHashMap.newKeySet() : turnRecords.unfinishedNodePaths;
     this.failedNodePaths =
         turnRecords == null ? ConcurrentHashMap.newKeySet() : turnRecords.failedNodePaths;
+    // A retried workflow restarts the count, as it restarts its node numbering, so its hops replay.
     boolean restartsTopLevelRuns =
         parentState == null && previousAttempt != null && node instanceof Workflow;
-    // Seeded with the root's own run, so a top-level hop named like the root gets the next ID.
-    this.topLevelRunCounts =
-        turnRecords == null || restartsTopLevelRuns
-            ? new ConcurrentHashMap<>(ImmutableMap.of(node.name(), 1))
-            : turnRecords.topLevelRunCounts;
+    if (turnRecords != null && !restartsTopLevelRuns) {
+      this.topLevelRunCounts = turnRecords.topLevelRunCounts;
+    } else {
+      // A root takes the runs on its own path, so a top-level hop to one of them gets a new ID.
+      this.topLevelRunCounts = new ConcurrentHashMap<>();
+      takeRunsOnPath(topLevelRunCounts, nodePath);
+    }
     this.resumeInputs = Collections.unmodifiableMap(new LinkedHashMap<>(builder.resumeInputs));
     // A retried workflow restarts its node numbering, so its finished nodes replay.
     boolean continuesChildRuns = previousAttempt != null && !(node instanceof Workflow);
@@ -377,6 +384,8 @@ public final class NodeExecutionState {
   /**
    * Sends {@code event}, which needs an ID, on behalf of {@link Context#emit(Event)}; false if no
    * body runs.
+   *
+   * <p>This method is only for use by Agent Development Kit.
    */
   public boolean emitFromBody(Event event) {
     checkArgument(!isNullOrEmpty(checkNotNull(event).id()), "Context.emit needs an event ID.");
@@ -452,17 +461,63 @@ public final class NodeExecutionState {
     return node instanceof Workflow && node.outputSchema().isPresent();
   }
 
+  /** Returns the trace context the children of this run start in. */
+  NodeTracing.TraceContext traceContext() {
+    return traceContext;
+  }
+
+  /** Sets the trace context the children of this run start in. */
+  void traceContext(NodeTracing.TraceContext traceContext) {
+    this.traceContext = checkNotNull(traceContext);
+  }
+
   /** Returns the next run ID for a child node named {@code name}, counting from {@code "1"}. */
   String nextChildRunId(String name) {
     return String.valueOf(childRunCounts.merge(name, 1, Integer::sum));
   }
 
+  /** Records that this run ended because a child waits for input. */
+  void markWaitsOnChild() {
+    waitsOnChild = true;
+  }
+
+  /** Returns whether this run ended because a child waits for input. */
+  boolean waitsOnChild() {
+    return waitsOnChild;
+  }
+
+  /** Returns the run counts of the nodes that run at the top of the invocation. */
+  ConcurrentMap<String, Integer> topLevelRunCounts() {
+    return topLevelRunCounts;
+  }
+
   /**
-   * Returns the next run ID for a node named {@code name} that runs at the top of the invocation,
-   * beside this run's root.
+   * Returns the next run ID that {@code runCounts}, the run counts at the top of an invocation,
+   * gives a node named {@code name} under its ancestor agents' {@code parentPath}, which is null
+   * when it has none.
    */
-  String nextTopLevelRunId(String name) {
-    return String.valueOf(topLevelRunCounts.merge(name, 1, Integer::sum));
+  static String nextTopLevelRunId(
+      ConcurrentMap<String, Integer> runCounts, @Nullable String parentPath, String name) {
+    String key = parentPath == null ? name : parentPath + "/" + name;
+    return String.valueOf(runCounts.merge(key, 1, Integer::sum));
+  }
+
+  /** Records each run on {@code path}, such as {@code a@1/b@2}, as taken in {@code runCounts}. */
+  static void takeRunsOnPath(ConcurrentMap<String, Integer> runCounts, String path) {
+    String prefix = null;
+    for (String segment : Splitter.on('/').split(path)) {
+      int at = segment.lastIndexOf('@');
+      if (at < 0) {
+        return;
+      }
+      String name = segment.substring(0, at);
+      // A run ID that isn't a count, such as a caller's own, takes no count.
+      Integer run = Ints.tryParse(segment.substring(at + 1));
+      if (run != null) {
+        runCounts.merge(prefix == null ? name : prefix + "/" + name, run, Math::max);
+      }
+      prefix = prefix == null ? segment : prefix + "/" + segment;
+    }
   }
 
   /**
@@ -513,6 +568,8 @@ public final class NodeExecutionState {
   /**
    * Returns whether another run at {@code path}, under the same root, started in this turn and has
    * not finished, such as a delegator whose task handed off to this run.
+   *
+   * <p>This method is only for use by Agent Development Kit.
    */
   public boolean otherRunInProgress(String path) {
     return !path.equals(nodePath) && unfinishedNodePaths.contains(path);
@@ -748,7 +805,6 @@ public final class NodeExecutionState {
   private record OutputState(OutputStatus status, @Nullable Object value) {}
 
   /** Builder for {@link NodeExecutionState}. */
-  @Experimental
   static final class Builder {
     private @Nullable Node node;
     private NodeRunner.@Nullable EventSink eventSink;
@@ -760,6 +816,7 @@ public final class NodeExecutionState {
     private @Nullable NodeExecutionState previousAttempt;
     private @Nullable NodeExecutionState topLevelPeer;
     private @Nullable ActivationScope enclosingScope;
+    private @Nullable String basePath;
 
     private Builder() {}
 
@@ -843,6 +900,16 @@ public final class NodeExecutionState {
     @CanIgnoreReturnValue
     Builder enclosingScope(@Nullable ActivationScope enclosingScope) {
       this.enclosingScope = enclosingScope;
+      return this;
+    }
+
+    /**
+     * Sets the node path that a run without a parent extends, such as the path of the ancestor
+     * agents of an agent that runs at the top of the invocation, or null to start a new path.
+     */
+    @CanIgnoreReturnValue
+    Builder basePath(@Nullable String basePath) {
+      this.basePath = basePath;
       return this;
     }
 

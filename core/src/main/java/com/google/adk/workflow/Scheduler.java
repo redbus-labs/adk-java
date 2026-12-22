@@ -23,7 +23,6 @@ import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.Context;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
-import com.google.adk.annotations.Experimental;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
 import com.google.adk.telemetry.Tracing;
@@ -56,7 +55,6 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import org.jspecify.annotations.Nullable;
 
 /** One run of one workflow's scheduling loop. Discarded when the run ends. */
-@Experimental
 final class Scheduler {
 
   private final Workflow workflow;
@@ -247,7 +245,8 @@ final class Scheduler {
               recoveredNode,
               /* dynamic= */ false,
               workflowState.childCanceledMidRun(childKey),
-              workflowState.childFailedThisTurn(childKey));
+              workflowState.childFailedThisTurn(childKey),
+              context.invocationContext());
       Single<Context> nodeRun;
       // Only a run, or a replay that completes an answered transfer, marks a step.
       boolean marksStep = true;
@@ -269,7 +268,8 @@ final class Scheduler {
         if (!marksStep) {
           replayed.add(nodeName);
         }
-        if (interception.transferToAgent() == null || !TransferTarget.handsOff(node)) {
+        if (interception.transferToAgent() == null
+            || !TransferTarget.handsOff(node, context.invocationContext())) {
           if (marksStep) {
             emitCheckpoint();
           }
@@ -292,6 +292,7 @@ final class Scheduler {
                 .overrideBranch(trigger.branch())
                 .resumeInputs(interception.resumeInputs())
                 .openInterrupts(interception.interrupts())
+                .directOpenInterrupts(interception.directInterrupts())
                 .build()
                 .run(trigger.input())
                 .compose(Tracing.withContext(traceContext));

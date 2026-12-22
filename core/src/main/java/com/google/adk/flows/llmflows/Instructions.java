@@ -44,12 +44,13 @@ public final class Instructions implements RequestProcessor {
     if (agent.rootAgent() instanceof LlmAgent rootAgent) {
       builderSingle =
           appendInstruction(
-              builderSingle, context, rootAgent.canonicalGlobalInstruction(readonlyContext));
+              builderSingle, context, rootAgent.canonicalGlobalInstruction(readonlyContext), false);
     }
 
     // Process agent-specific instruction
     builderSingle =
-        appendInstruction(builderSingle, context, agent.canonicalInstruction(readonlyContext));
+        appendInstruction(
+            builderSingle, context, agent.canonicalInstruction(readonlyContext), true);
 
     return builderSingle.map(
         finalBuilder ->
@@ -60,7 +61,8 @@ public final class Instructions implements RequestProcessor {
   private Single<LlmRequest.Builder> appendInstruction(
       Single<LlmRequest.Builder> builderSingle,
       InvocationContext context,
-      Single<Map.Entry<String, Boolean>> instructionEntrySingle) {
+      Single<Map.Entry<String, Boolean>> instructionEntrySingle,
+      boolean agentOwned) {
     return builderSingle.flatMap(
         builder ->
             instructionEntrySingle.flatMap(
@@ -71,12 +73,17 @@ public final class Instructions implements RequestProcessor {
                     return Single.just(builder);
                   }
                   if (bypassStateInjection) {
-                    return Single.just(builder.appendInstructions(ImmutableList.of(instruction)));
+                    return Single.just(
+                        agentOwned
+                            ? builder.appendAgentInstruction(instruction)
+                            : builder.appendInstructions(ImmutableList.of(instruction)));
                   }
                   return InstructionUtils.injectSessionState(context, instruction)
                       .map(
                           resolvedInstr ->
-                              builder.appendInstructions(ImmutableList.of(resolvedInstr)));
+                              agentOwned
+                                  ? builder.appendAgentInstruction(resolvedInstr)
+                                  : builder.appendInstructions(ImmutableList.of(resolvedInstr)));
                 }));
   }
 }

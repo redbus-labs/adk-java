@@ -20,6 +20,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.adk.models.sarvamai.SarvamAiConfig;
 import com.google.adk.models.sarvamai.SarvamAiException;
+import com.google.adk.models.sarvamai.audio.Pcm16Audio;
 import com.google.adk.transcription.ServiceHealth;
 import com.google.adk.transcription.ServiceType;
 import com.google.adk.transcription.TranscriptionConfig;
@@ -79,7 +80,11 @@ public final class SarvamSttService implements TranscriptionService {
     try {
       String sttModel = config.sttModel().orElse("saaras:v3");
       String mode = config.sttMode().orElse("transcribe");
-      String languageCode = config.sttLanguageCode().orElse(requestConfig.getLanguage());
+      String rawLanguage =
+          config
+              .sttLanguageCode()
+              .orElseGet(() -> requestConfig != null ? requestConfig.getLanguage() : null);
+      String languageCode = SarvamAiConfig.normalizeLanguageCode(rawLanguage);
 
       RequestBody fileBody = RequestBody.create(audioData, MediaType.parse("audio/wav"));
 
@@ -90,7 +95,7 @@ public final class SarvamSttService implements TranscriptionService {
               .addFormDataPart("model", sttModel)
               .addFormDataPart("mode", mode);
 
-      if (languageCode != null && !"auto".equals(languageCode)) {
+      if (languageCode != null) {
         bodyBuilder.addFormDataPart("language_code", languageCode);
       }
 
@@ -130,6 +135,20 @@ public final class SarvamSttService implements TranscriptionService {
     } catch (Exception e) {
       throw new TranscriptionException("STT transcription failed", e);
     }
+  }
+
+  /**
+   * Transcribes signed, little-endian PCM16 after adding a WAV container.
+   *
+   * <p>The caller supplies the actual audio format; this method does not guess whether arbitrary
+   * bytes are PCM. Use {@link #transcribe} for audio that already has a WAV container. The STT
+   * model remains configurable through {@link SarvamAiConfig.Builder#sttModel}, including
+   * saaras:v4.
+   */
+  public TranscriptionResult transcribePcm16(
+      byte[] pcm, int sampleRate, int channels, TranscriptionConfig requestConfig)
+      throws TranscriptionException {
+    return transcribe(Pcm16Audio.toWav(pcm, sampleRate, channels), requestConfig);
   }
 
   @Override

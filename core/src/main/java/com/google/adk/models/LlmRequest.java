@@ -102,6 +102,12 @@ public abstract class LlmRequest extends JsonBaseModel {
   @JsonIgnore
   public abstract Optional<Integer> cacheableContentsTokenCount();
 
+  /** Exact location of the resolved agent instruction, separate from framework instructions. */
+  public record AgentInstruction(String text, int configOffset, int liveOffset) {}
+
+  @JsonIgnore
+  public abstract Optional<AgentInstruction> agentInstruction();
+
   /** returns the first system instruction text from the request if present. */
   @JsonIgnore
   public Optional<String> getFirstSystemInstruction() {
@@ -178,6 +184,31 @@ public abstract class LlmRequest extends JsonBaseModel {
     @CanIgnoreReturnValue
     public abstract Builder cacheableContentsTokenCount(
         @Nullable Integer cacheableContentsTokenCount);
+
+    @CanIgnoreReturnValue
+    public abstract Builder agentInstruction(@Nullable AgentInstruction instruction);
+
+    /** Appends and records only the agent-owned instruction for per-model replacement. */
+    public final Builder appendAgentInstruction(String instruction) {
+      if (instruction.isEmpty()) return this;
+      Optional<String> configText =
+          config()
+              .flatMap(GenerateContentConfig::systemInstruction)
+              .flatMap(Content::parts)
+              .flatMap(parts -> parts.stream().findFirst())
+              .flatMap(Part::text);
+      Optional<String> liveText =
+          liveConnectConfig()
+              .systemInstruction()
+              .flatMap(Content::parts)
+              .flatMap(parts -> parts.stream().findFirst())
+              .flatMap(Part::text);
+      // appendInstructions inserts two newlines when a text part already exists, even if empty.
+      int configOffset = configText.map(text -> text.length() + 2).orElse(0);
+      int liveOffset = liveText.map(text -> text.length() + 2).orElse(0);
+      appendInstructions(List.of(instruction));
+      return agentInstruction(new AgentInstruction(instruction, configOffset, liveOffset));
+    }
 
     @CanIgnoreReturnValue
     public final Builder appendInstructions(List<String> instructions) {

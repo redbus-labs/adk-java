@@ -28,6 +28,8 @@ import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.RunConfig;
 import com.google.adk.artifacts.InMemoryArtifactService;
 import com.google.adk.events.Event;
+import com.google.adk.models.DisallowedFileUriException;
+import com.google.adk.models.FileUriPolicy;
 import com.google.adk.plugins.PluginManager;
 import com.google.adk.sessions.InMemorySessionService;
 import com.google.adk.sessions.Session;
@@ -63,18 +65,25 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import org.jspecify.annotations.Nullable;
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.ExternalResource;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
+import org.slf4j.event.Level;
 
 @RunWith(JUnit4.class)
 public final class ResponseConverterTest {
+
   // Invocation metadata an ADK Python agent writes on every task and update; no event field.
   private static final ImmutableMap<String, Object> INVOCATION_METADATA =
       ImmutableMap.of("adk_app_name", "app", "adk_user_id", "user", "adk_session_id", "session");
   private static final String USAGE = A2AMetadataKey.USAGE_METADATA.getType();
   private static final String USAGE_7 = "{\"totalTokenCount\":7}";
+
+  @Rule public final ExternalResource logs = RecordingLogs.rule();
 
   private InvocationContext invocationContext;
   private Session session;
@@ -119,7 +128,7 @@ public final class ResponseConverterTest {
   }
 
   private static final String PEER_URI = "gs://peer-artifacts/app/report.pdf";
-  // Admitted by the default policy but not by ALLOW_PEER, so the two paths differ.
+  // Outside ALLOW_PEER's prefix, so only PEER_URI distinguishes it from the default policy.
   private static final String OTHER_URI = "gs://elsewhere/app/report.pdf";
   private static final A2APartConverter ALLOW_PEER =
       PartConverter.defaultConverter(FileUriPolicy.allowPrefixes("gs://peer-artifacts/"));
@@ -189,7 +198,7 @@ public final class ResponseConverterTest {
 
       assertWithMessage("default, %s", clientEvent.getClass().getSimpleName())
           .that(fileUris(withDefault))
-          .containsExactly(PEER_URI, OTHER_URI);
+          .isEmpty();
       assertWithMessage("converter, %s", clientEvent.getClass().getSimpleName())
           .that(fileUris(withConverter))
           .containsExactly(PEER_URI);
@@ -466,6 +475,30 @@ public final class ResponseConverterTest {
 
       assertWithMessage(text).that(event.errorCode()).hasValue(new FinishReason(text));
     }
+  }
+
+  @Test
+  public void taskToEvent_withUnparseableUsage_logsOnlyKeyAndExceptionType() {
+    String secret = "PEER-SECRET-7f3a";
+    Task task =
+        testTask()
+            .status(new TaskStatus(TaskState.COMPLETED))
+            .metadata(
+                ImmutableMap.of(
+                    A2AMetadataKey.USAGE_METADATA.getType(),
+                    "{\"totalTokenCount\": \"" + secret + "\"}"))
+            .build();
+
+    Event event = ResponseConverter.taskToEvent(task, invocationContext);
+
+    assertThat(event.usageMetadata()).isEmpty();
+    assertThat(RecordingLogs.entries())
+        .containsExactly(
+            new RecordingLogs.Entry(
+                Level.WARN,
+                "Dropping unparseable A2A metadata for key adk_usage_metadata"
+                    + " (InvalidFormatException)",
+                null));
   }
 
   @Test
@@ -1529,6 +1562,94 @@ public final class ResponseConverterTest {
   }
 
   @Test
+  public void clientEventToEvent_withOnlyUnconvertibleArtifactPartAndErrorCode_keepsEvent() {
+    Event result =
+        ResponseConverter.clientEventToEvent(
+                unconvertibleArtifactUpdate(
+                    /* append= */ false, /* lastChunk= */ true, "SAFETY", null),
+                invocationContext)
+            .orElseThrow();
+
+    assertThat(result.errorCode()).hasValue(new FinishReason(FinishReason.Known.SAFETY));
+    assertThat(result.content()).isEmpty();
+    assertThat(result.partial().orElse(false)).isFalse();
+  }
+
+  @Test
+  public void clientEventToEvent_withOnlyUnconvertibleAppendedLastChunkAndErrorCode_isFinal() {
+    Event result =
+        ResponseConverter.clientEventToEvent(
+                unconvertibleArtifactUpdate(
+                    /* append= */ true, /* lastChunk= */ true, "SAFETY", null),
+                invocationContext)
+            .orElseThrow();
+
+    assertThat(result.partial().orElse(false)).isFalse();
+  }
+
+  @Test
+  public void clientEventToEvent_withOnlyUnconvertibleMidStreamChunkAndErrorCode_isPartial() {
+    Event result =
+        ResponseConverter.clientEventToEvent(
+                unconvertibleArtifactUpdate(
+                    /* append= */ true, /* lastChunk= */ false, "SAFETY", null),
+                invocationContext)
+            .orElseThrow();
+
+    assertThat(result.partial()).hasValue(true);
+  }
+
+  @Test
+  public void
+      clientEventToEvent_withOnlyUnconvertibleArtifactPartAndErrorCodeOnUpdate_returnsEmpty() {
+    // As in ADK Python, only the artifact's own error code keeps an event with no content.
+    assertThat(
+            ResponseConverter.clientEventToEvent(
+                unconvertibleArtifactUpdate(
+                    /* append= */ false, /* lastChunk= */ true, null, "SAFETY"),
+                invocationContext))
+        .isEmpty();
+  }
+
+  @Test
+  public void
+      clientEventToEvent_withOnlyUnconvertiblePartsAndErrorCodeInWorkingStatus_keepsEvent() {
+    Message statusMessage =
+        agentMessage()
+            .parts(ImmutableList.of(invalidBase64Part()))
+            .metadata(ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), "SAFETY"))
+            .build();
+    TaskStatus status = new TaskStatus(TaskState.WORKING, statusMessage, null);
+    TaskStatusUpdateEvent updateEvent =
+        new TaskStatusUpdateEvent("task-1", status, "context-1", false, null);
+    TaskUpdateEvent event = new TaskUpdateEvent(testTask().status(status).build(), updateEvent);
+
+    Event result = ResponseConverter.clientEventToEvent(event, invocationContext).orElseThrow();
+
+    assertThat(result.errorCode()).hasValue(new FinishReason(FinishReason.Known.SAFETY));
+    assertThat(result.content()).isEmpty();
+    assertThat(result.turnComplete().orElse(false)).isFalse();
+  }
+
+  @Test
+  public void
+      clientEventToEvent_withOnlyUnconvertiblePartsAndErrorCodeOnWorkingUpdate_returnsEmpty() {
+    // As in ADK Python, only the status message's own error code keeps an event with no content.
+    Message statusMessage = agentMessage().parts(ImmutableList.of(invalidBase64Part())).build();
+    TaskStatus status = new TaskStatus(TaskState.WORKING, statusMessage, null);
+    TaskStatusUpdateEvent updateEvent =
+        new TaskStatusUpdateEvent(
+            "task-1",
+            status,
+            "context-1",
+            false,
+            ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), "SAFETY"));
+    TaskUpdateEvent event = new TaskUpdateEvent(testTask().status(status).build(), updateEvent);
+
+    assertThat(ResponseConverter.clientEventToEvent(event, invocationContext)).isEmpty();
+  }
+
+  @Test
   public void clientEventToEvent_withMetadataOnUpdateAndStatusMessage_fillsInMissingKeys() {
     Message statusMessage =
         agentMessage()
@@ -1724,6 +1845,37 @@ public final class ResponseConverterTest {
 
     Optional<Event> optionalEvent = ResponseConverter.clientEventToEvent(event, invocationContext);
     assertThat(optionalEvent).isEmpty();
+  }
+
+  /** An artifact update for task-1 whose only part does not convert. */
+  private TaskUpdateEvent unconvertibleArtifactUpdate(
+      boolean append,
+      boolean lastChunk,
+      @Nullable String artifactErrorCode,
+      @Nullable String updateErrorCode) {
+    Artifact artifact =
+        new Artifact.Builder()
+            .artifactId("artifact-1")
+            .parts(ImmutableList.of(invalidBase64Part()))
+            .metadata(
+                artifactErrorCode == null
+                    ? ImmutableMap.of()
+                    : ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), artifactErrorCode))
+            .build();
+    TaskArtifactUpdateEvent update =
+        new TaskArtifactUpdateEvent.Builder()
+            .append(append)
+            .lastChunk(lastChunk)
+            .contextId("context-1")
+            .artifact(artifact)
+            .taskId("task-1")
+            .metadata(
+                updateErrorCode == null
+                    ? ImmutableMap.of()
+                    : ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), updateErrorCode))
+            .build();
+    return new TaskUpdateEvent(
+        testTask().status(new TaskStatus(TaskState.WORKING)).build(), update);
   }
 
   /** An artifact with one text part and {@code metadata}. */

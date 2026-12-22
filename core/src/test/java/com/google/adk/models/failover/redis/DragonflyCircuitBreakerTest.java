@@ -118,11 +118,11 @@ class DragonflyCircuitBreakerTest {
       var fallback = mock(com.google.adk.models.BaseLlm.class);
       when(primary.model()).thenReturn("primary");
       when(fallback.model()).thenReturn("fallback");
-      when(primary.generateContent(any(), anyBoolean()))
+      when(primary.generateContent(any(), anyBoolean(), any()))
           .thenReturn(
               io.reactivex.rxjava3.core.Flowable.error(
                   new LlmHttpException(503, "unavailable", null)));
-      when(fallback.generateContent(any(), anyBoolean()))
+      when(fallback.generateContent(any(), anyBoolean(), any()))
           .thenReturn(
               io.reactivex.rxjava3.core.Flowable.just(
                   com.google.adk.models.LlmResponse.builder().build()));
@@ -146,6 +146,63 @@ class DragonflyCircuitBreakerTest {
               any(ZAddParams.class));
     } finally {
       LlmCallMetrics.setRecorder(previous);
+    }
+  }
+
+  @Test
+  void transitionsRecordReadableIstHistoriesWithSevenDayTtl() {
+    var transitions = DragonflyCircuitBreaker.transitionKeys("primary");
+    when(jedis.zcount(eq(keys.get(0)), anyDouble(), anyDouble())).thenReturn(11L);
+    breaker.onFailure("primary", "opens");
+    verify(jedis)
+        .zadd(
+            eq(transitions.get(0)),
+            eq(1000.5),
+            eq("1970-01-01 05:46:40.500000 IST (+05:30) | opens"),
+            any(ZAddParams.class));
+    verify(jedis).expire(transitions.get(0), 604800L);
+    verify(jedis, never()).expire(eq(transitions.get(1)), anyLong());
+
+    when(jedis.hget(keys.get(2), "open")).thenReturn("1");
+    when(jedis.zcount(eq(keys.get(1)), anyDouble(), anyDouble())).thenReturn(2L);
+    breaker.onSuccess("primary", "closes");
+    verify(jedis)
+        .zadd(
+            eq(transitions.get(1)),
+            eq(1000.5),
+            eq("1970-01-01 05:46:40.500000 IST (+05:30) | closes"),
+            any(ZAddParams.class));
+    verify(jedis).expire(transitions.get(1), 604800L);
+    for (String key : transitions) {
+      verify(jedis, times(2)).zremrangeByScore(key, Double.NEGATIVE_INFINITY, -603799.5);
+    }
+  }
+
+  @Test
+  void istTimestampPreservesMicrosecondsAcrossDateBoundaryWithoutChangingEpochScore() {
+    long seconds = java.time.Instant.parse("2026-11-30T20:45:12Z").getEpochSecond();
+    when(jedis.sendCommand(redis.clients.jedis.Protocol.Command.TIME))
+        .thenReturn(List.of(seconds, 123456L));
+    when(jedis.zcount(eq(keys.get(0)), anyDouble(), anyDouble())).thenReturn(11L);
+
+    breaker.onFailure("primary", "modern");
+
+    verify(jedis)
+        .zadd(
+            eq(DragonflyCircuitBreaker.transitionKeys("primary").get(0)),
+            eq(seconds + 0.123456),
+            eq("2026-12-01 02:15:12.123456 IST (+05:30) | modern"),
+            any(ZAddParams.class));
+    verify(jedis).expire(DragonflyCircuitBreaker.transitionKeys("primary").get(0), 604800L);
+  }
+
+  @Test
+  void ordinaryOutcomesDoNotAddTransitionEntriesOrExtendTheirTtl() {
+    breaker.onFailure("primary", "failure");
+    breaker.onSuccess("primary", "success");
+    for (String key : DragonflyCircuitBreaker.transitionKeys("primary")) {
+      verify(jedis, never()).zadd(eq(key), anyDouble(), anyString(), any(ZAddParams.class));
+      verify(jedis, never()).expire(eq(key), anyLong());
     }
   }
 
