@@ -14,9 +14,12 @@ import com.google.adk.models.errors.LlmHttpException;
 import com.google.adk.tools.BaseTool;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
+import com.google.genai.types.Blob;
 import com.google.genai.types.Content;
 import com.google.genai.types.CustomMetadata;
+import com.google.genai.types.FileData;
 import com.google.genai.types.FunctionCall;
+import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.FunctionDeclaration;
 import com.google.genai.types.GenerateContentConfig;
 import com.google.genai.types.GenerateContentResponseUsageMetadata;
@@ -43,16 +46,20 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 import java.util.logging.Level;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -73,6 +80,8 @@ import software.amazon.awssdk.services.bedrockruntime.BedrockRuntimeAsyncClient;
 import software.amazon.awssdk.services.bedrockruntime.BedrockRuntimeAsyncClientBuilder;
 import software.amazon.awssdk.services.bedrockruntime.BedrockRuntimeClient;
 import software.amazon.awssdk.services.bedrockruntime.auth.scheme.BedrockRuntimeAuthSchemeProvider;
+import software.amazon.awssdk.services.bedrockruntime.model.AudioBlock;
+import software.amazon.awssdk.services.bedrockruntime.model.AudioSource;
 import software.amazon.awssdk.services.bedrockruntime.model.BedrockRuntimeException;
 import software.amazon.awssdk.services.bedrockruntime.model.ContentBlock;
 import software.amazon.awssdk.services.bedrockruntime.model.ConverseRequest;
@@ -80,9 +89,14 @@ import software.amazon.awssdk.services.bedrockruntime.model.ConverseResponse;
 import software.amazon.awssdk.services.bedrockruntime.model.ConverseStreamOutput;
 import software.amazon.awssdk.services.bedrockruntime.model.ConverseStreamRequest;
 import software.amazon.awssdk.services.bedrockruntime.model.ConverseStreamResponseHandler;
+import software.amazon.awssdk.services.bedrockruntime.model.DocumentBlock;
+import software.amazon.awssdk.services.bedrockruntime.model.DocumentSource;
+import software.amazon.awssdk.services.bedrockruntime.model.ImageBlock;
+import software.amazon.awssdk.services.bedrockruntime.model.ImageSource;
 import software.amazon.awssdk.services.bedrockruntime.model.Message;
 import software.amazon.awssdk.services.bedrockruntime.model.ReasoningContentBlock;
 import software.amazon.awssdk.services.bedrockruntime.model.ReasoningTextBlock;
+import software.amazon.awssdk.services.bedrockruntime.model.S3Location;
 import software.amazon.awssdk.services.bedrockruntime.model.SystemContentBlock;
 import software.amazon.awssdk.services.bedrockruntime.model.Tool;
 import software.amazon.awssdk.services.bedrockruntime.model.ToolConfiguration;
@@ -91,6 +105,8 @@ import software.amazon.awssdk.services.bedrockruntime.model.ToolResultBlock;
 import software.amazon.awssdk.services.bedrockruntime.model.ToolResultContentBlock;
 import software.amazon.awssdk.services.bedrockruntime.model.ToolSpecification;
 import software.amazon.awssdk.services.bedrockruntime.model.ToolUseBlock;
+import software.amazon.awssdk.services.bedrockruntime.model.VideoBlock;
+import software.amazon.awssdk.services.bedrockruntime.model.VideoSource;
 
 /**
  * @author ryzen
@@ -285,33 +301,65 @@ public class BedrockBaseLM extends BaseLlm {
     return "user";
   }
 
-  private static String toolUseIdForName(String name) {
-    return "tooluse_" + cleanForIdentifierPattern(name == null ? "tool" : name);
-  }
+  static final class ToolCallIds {
+    private static final Pattern VALID_ID = Pattern.compile("[a-zA-Z0-9_.:-]{1,64}");
+    private record PendingCall(String sourceId, String name, String bedrockId) {}
+    private final Set<String> reservedIds = new HashSet<>();
+    private final Set<String> seenSourceIds = new HashSet<>();
+    private final List<PendingCall> pending = new ArrayList<>();
+    private int nextGeneratedId;
 
-  private static String resolveToolUseIdForFunctionResponse(
-      List<Content> contents, int responseMessageIndex, String toolName) {
-    for (int i = responseMessageIndex - 1; i >= 0; i--) {
-      Content c = contents.get(i);
-      String role = c.role().orElse("user");
-      if (!"model".equals(role) && !"assistant".equals(role)) {
-        continue;
-      }
-      for (Part p : c.parts().orElse(ImmutableList.of())) {
-        if (p.functionCall().isPresent()) {
-          FunctionCall fc = p.functionCall().get();
-          if (toolName.equals(fc.name().orElse(""))) {
-            return fc.id().orElse(toolUseIdForName(toolName));
-          }
+    ToolCallIds(List<Content> contents) {
+      for (Content content : contents) {
+        for (Part part : content.parts().orElse(ImmutableList.of())) {
+          part.functionCall().flatMap(FunctionCall::id)
+              .filter(id -> VALID_ID.matcher(id).matches()).ifPresent(reservedIds::add);
         }
       }
     }
-    return toolUseIdForName(toolName);
+
+    String forCall(FunctionCall call) {
+      String sourceId = call.id().filter(id -> !id.isBlank()).orElse(null);
+      String name = call.name().filter(n -> !n.isBlank())
+          .orElseThrow(() -> new IllegalArgumentException("Tool call name is missing"));
+      if (sourceId != null && !seenSourceIds.add(sourceId)) {
+        throw new IllegalArgumentException("Duplicate tool call ID in Bedrock history");
+      }
+      String bedrockId = sourceId != null && VALID_ID.matcher(sourceId).matches()
+          ? sourceId : nextId();
+      pending.add(new PendingCall(sourceId, name, bedrockId));
+      return bedrockId;
+    }
+
+    String forResponse(FunctionResponse response) {
+      String sourceId = response.id().filter(id -> !id.isBlank()).orElse(null);
+      String name = response.name().filter(n -> !n.isBlank()).orElse(null);
+      List<PendingCall> matches = pending.stream()
+          .filter(call -> sourceId != null
+              ? sourceId.equals(call.sourceId()) && (name == null || name.equals(call.name()))
+              : name != null && name.equals(call.name()))
+          .toList();
+      if (matches.size() != 1) {
+        throw new IllegalArgumentException(
+            "Cannot uniquely match tool response to an unanswered call");
+      }
+      PendingCall matched = matches.get(0);
+      pending.remove(matched);
+      return matched.bedrockId();
+    }
+
+    private String nextId() {
+      String candidate;
+      do {
+        candidate = "bedrock_tool_" + nextGeneratedId++;
+      } while (!reservedIds.add(candidate));
+      return candidate;
+    }
   }
 
   /** Converts ADK Content to a Bedrock Converse message with proper toolUse/toolResult blocks. */
   static JSONObject contentToBedrockMessage(
-      Content item, List<Content> allContents, int messageIndex) {
+      Content item, ToolCallIds toolCallIds) {
     JSONObject messageQuantum = new JSONObject();
     String bedrockRole = mapBedrockRole(item.role().orElse("user"));
     messageQuantum.put("role", bedrockRole);
@@ -331,10 +379,8 @@ public class BedrockBaseLM extends BaseLlm {
             new JSONObject().put("reasoningContent", new JSONObject(reasoningContent)));
       } else if (part.functionResponse().isPresent()) {
         var fr = part.functionResponse().get();
-        String name = fr.name().orElse("tool");
         JSONObject toolResult = new JSONObject();
-        toolResult.put(
-            "toolUseId", resolveToolUseIdForFunctionResponse(allContents, messageIndex, name));
+        toolResult.put("toolUseId", toolCallIds.forResponse(fr));
         toolResult.put("status", "success");
         JSONArray resultContent = new JSONArray();
         resultContent.put(
@@ -345,23 +391,103 @@ public class BedrockBaseLM extends BaseLlm {
         var fc = part.functionCall().get();
         String name = fc.name().orElse("tool");
         JSONObject toolUse = new JSONObject();
-        toolUse.put("toolUseId", fc.id().orElse(toolUseIdForName(name)));
+        toolUse.put("toolUseId", toolCallIds.forCall(fc));
         toolUse.put("name", name);
         toolUse.put("input", new JSONObject(fc.args().orElse(Map.of())));
         contentArray.put(new JSONObject().put("toolUse", toolUse));
+      } else if (part.inlineData().isPresent()) {
+        if (!"user".equals(bedrockRole)) {
+          throw new IllegalArgumentException(
+              "Bedrock attachments are supported only in user messages");
+        }
+        contentArray.put(inlineDataToBedrockBlock(part.inlineData().get()));
+      } else if (part.fileData().isPresent()) {
+        if (!"user".equals(bedrockRole)) {
+          throw new IllegalArgumentException("Bedrock attachments are supported only in user messages");
+        }
+        contentArray.put(fileDataToBedrockBlock(part.fileData().get()));
       } else if (part.text().isPresent() && !part.text().get().isBlank()) {
         contentArray.put(new JSONObject().put("text", part.text().get()));
       }
     }
 
+    boolean hasDocument = false;
+    boolean hasText = false;
+    for (int i = 0; i < contentArray.length(); i++) {
+      hasDocument |= contentArray.getJSONObject(i).has("document");
+      hasText |= contentArray.getJSONObject(i).has("text");
+    }
+    if (hasDocument && !hasText) {
+      contentArray.put(new JSONObject().put("text", "Please analyze the attached document."));
+    }
     messageQuantum.put("content", contentArray);
     return messageQuantum;
   }
 
+  private static JSONObject inlineDataToBedrockBlock(Blob blob) {
+    byte[] bytes =
+        blob.data()
+            .filter(data -> data.length > 0)
+            .orElseThrow(() -> new IllegalArgumentException("Attachment data is empty"));
+    JSONObject source = new JSONObject().put("bytes", Base64.getEncoder().encodeToString(bytes));
+    return mediaToBedrockBlock(blob.mimeType().orElse(""), source);
+  }
+
+  private static JSONObject fileDataToBedrockBlock(FileData file) {
+    String value = file.fileUri().orElseThrow(
+        () -> new IllegalArgumentException("Attachment URI is missing"));
+    URI uri;
+    try {
+      uri = URI.create(value);
+    } catch (IllegalArgumentException e) {
+      throw new IllegalArgumentException("Invalid Bedrock attachment URI");
+    }
+    if (!"s3".equals(uri.getScheme()) || uri.getHost() == null || uri.getRawUserInfo() != null
+        || uri.getPort() != -1 || uri.getRawQuery() != null || uri.getRawFragment() != null
+        || uri.getRawPath() == null || uri.getRawPath().length() < 2) {
+      throw new IllegalArgumentException("Bedrock file attachments require an s3://bucket/key URI");
+    }
+    JSONObject source = new JSONObject().put("s3Location", new JSONObject().put("uri", value));
+    return mediaToBedrockBlock(file.mimeType().orElse(""), source);
+  }
+
+  private static JSONObject mediaToBedrockBlock(String rawMime, JSONObject source) {
+    String mime = rawMime.split(";", 2)[0].trim().toLowerCase(Locale.ROOT);
+    String kind;
+    String format;
+    switch (mime) {
+      case "image/jpeg", "image/jpg" -> { kind = "image"; format = "jpeg"; }
+      case "image/png", "image/gif", "image/webp" -> { kind = "image"; format = mime.substring(6); }
+      case "application/pdf" -> { kind = "document"; format = "pdf"; }
+      case "text/csv" -> { kind = "document"; format = "csv"; }
+      case "application/msword" -> { kind = "document"; format = "doc"; }
+      case "application/vnd.openxmlformats-officedocument.wordprocessingml.document" -> { kind = "document"; format = "docx"; }
+      case "application/vnd.ms-excel" -> { kind = "document"; format = "xls"; }
+      case "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" -> { kind = "document"; format = "xlsx"; }
+      case "text/html" -> { kind = "document"; format = "html"; }
+      case "text/plain" -> { kind = "document"; format = "txt"; }
+      case "text/markdown", "text/x-markdown" -> { kind = "document"; format = "md"; }
+      case "video/3gpp" -> { kind = "video"; format = "three_gp"; }
+      case "video/quicktime" -> { kind = "video"; format = "mov"; }
+      case "video/x-matroska" -> { kind = "video"; format = "mkv"; }
+      case "video/x-flv" -> { kind = "video"; format = "flv"; }
+      case "video/x-ms-wmv" -> { kind = "video"; format = "wmv"; }
+      case "video/mp4", "video/webm", "video/mpeg", "video/mpg" -> { kind = "video"; format = mime.substring(6); }
+      case "audio/x-matroska" -> { kind = "audio"; format = "mka"; }
+      case "audio/x-m4a" -> { kind = "audio"; format = "m4a"; }
+      case "audio/mp3", "audio/opus", "audio/wav", "audio/aac", "audio/flac", "audio/mp4", "audio/ogg", "audio/mkv", "audio/mka", "audio/x-aac", "audio/m4a", "audio/mpeg", "audio/mpga", "audio/pcm", "audio/webm" -> { kind = "audio"; format = mime.substring(6); }
+      default -> throw new IllegalArgumentException("Unsupported Bedrock attachment MIME type: " + mime);
+    }
+    JSONObject media = new JSONObject().put("format", format).put("source", source);
+    if (kind.equals("document")) media.put("name", "uploaded document");
+    return new JSONObject().put(kind, media);
+  }
+
   static JSONArray buildMessagesFromContents(List<Content> contents) {
     JSONArray messages = new JSONArray();
+    ToolCallIds toolCallIds = new ToolCallIds(contents);
     for (int i = 0; i < contents.size(); i++) {
-      JSONObject message = contentToBedrockMessage(contents.get(i), contents, i);
+      JSONObject message = contentToBedrockMessage(contents.get(i), toolCallIds);
       JSONArray content = message.getJSONArray("content");
       if (content.isEmpty()) {
         logger.debug("Skipping Bedrock message {} because it has no supported content", i);
@@ -462,7 +588,7 @@ public class BedrockBaseLM extends BaseLlm {
     }
   }
 
-  private static JSONObject buildConversePayload(
+  static JSONObject buildConversePayload(
       JSONArray system, JSONArray messages, JSONArray tools) {
     JSONObject payload = new JSONObject();
     if (system != null && system.length() > 0) {
@@ -524,6 +650,45 @@ public class BedrockBaseLM extends BaseLlm {
     if (block.has("text")) {
       return ContentBlock.fromText(block.optString("text", ""));
     }
+    if (block.has("image")) {
+      JSONObject image = block.getJSONObject("image");
+      JSONObject source = image.getJSONObject("source");
+      ImageSource.Builder builder = ImageSource.builder();
+      if (source.has("bytes")) builder.bytes(sdkMediaBytes(source));
+      else builder.s3Location(sdkMediaLocation(source));
+      return ContentBlock.fromImage(
+          ImageBlock.builder().format(image.getString("format"))
+              .source(builder.build()).build());
+    }
+    if (block.has("document")) {
+      JSONObject document = block.getJSONObject("document");
+      JSONObject source = document.getJSONObject("source");
+      DocumentSource.Builder builder = DocumentSource.builder();
+      if (source.has("bytes")) builder.bytes(sdkMediaBytes(source));
+      else builder.s3Location(sdkMediaLocation(source));
+      return ContentBlock.fromDocument(
+          DocumentBlock.builder().format(document.getString("format"))
+              .name(document.getString("name"))
+              .source(builder.build()).build());
+    }
+    if (block.has("video")) {
+      JSONObject video = block.getJSONObject("video");
+      JSONObject source = video.getJSONObject("source");
+      VideoSource.Builder builder = VideoSource.builder();
+      if (source.has("bytes")) builder.bytes(sdkMediaBytes(source));
+      else builder.s3Location(sdkMediaLocation(source));
+      return ContentBlock.fromVideo(VideoBlock.builder().format(video.getString("format"))
+          .source(builder.build()).build());
+    }
+    if (block.has("audio")) {
+      JSONObject audio = block.getJSONObject("audio");
+      JSONObject source = audio.getJSONObject("source");
+      AudioSource.Builder builder = AudioSource.builder();
+      if (source.has("bytes")) builder.bytes(sdkMediaBytes(source));
+      else builder.s3Location(sdkMediaLocation(source));
+      return ContentBlock.fromAudio(AudioBlock.builder().format(audio.getString("format"))
+          .source(builder.build()).build());
+    }
     if (block.has("toolUse")) {
       JSONObject toolUse = block.getJSONObject("toolUse");
       return ContentBlock.fromToolUse(
@@ -561,6 +726,14 @@ public class BedrockBaseLM extends BaseLlm {
           toSdkReasoningContent(block.getJSONObject("reasoningContent")));
     }
     throw new IllegalArgumentException("Unsupported Bedrock content block: " + block);
+  }
+
+  private static SdkBytes sdkMediaBytes(JSONObject source) {
+    return SdkBytes.fromByteArray(Base64.getDecoder().decode(source.getString("bytes")));
+  }
+
+  private static S3Location sdkMediaLocation(JSONObject source) {
+    return S3Location.builder().uri(source.getJSONObject("s3Location").getString("uri")).build();
   }
 
   private static List<Message> toSdkMessages(JSONArray messages) {
@@ -1442,7 +1615,6 @@ public class BedrockBaseLM extends BaseLlm {
       try (OutputStream outputStream = connection.getOutputStream();
           OutputStreamWriter writer = new OutputStreamWriter(outputStream, "UTF-8")) {
         writer.write(jsonString);
-        System.out.println("Bedrock Base LM => " + jsonString);
         writer.flush();
       }
 
@@ -1562,7 +1734,6 @@ public class BedrockBaseLM extends BaseLlm {
       connection.setFixedLengthStreamingMode(jsonString.getBytes().length);
       try (DataOutputStream outputStream = new DataOutputStream(connection.getOutputStream())) {
         outputStream.writeBytes(jsonString);
-        System.out.println("Bedrock Base LM => " + jsonString);
         outputStream.flush();
       }
       int responseCode = connection.getResponseCode();
