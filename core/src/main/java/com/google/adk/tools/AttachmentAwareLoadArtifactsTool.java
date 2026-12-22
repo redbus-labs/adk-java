@@ -15,6 +15,7 @@ import com.google.genai.types.Part;
 import com.google.genai.types.Schema;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Observable;
+import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -149,8 +150,7 @@ final class AttachmentAwareLoadArtifactsTool extends BaseTool {
                     new IllegalStateException(
                         "Preload artifact is outside the trusted scope: " + artifactName));
               }
-              return toolContext
-                  .loadArtifact(artifactName)
+              return loadScopedArtifact(toolContext, context, artifactName)
                   .switchIfEmpty(
                       Single.error(
                           new IllegalStateException("Artifact not found: " + artifactName)))
@@ -178,8 +178,7 @@ final class AttachmentAwareLoadArtifactsTool extends BaseTool {
 
   private Completable appendArtifactCatalogInstructions(
       LlmRequest.Builder requestBuilder, ToolContext toolContext) {
-    return toolContext
-        .listArtifacts()
+    return Single.just(resolveContext(toolContext).allowedArtifactNames().stream().sorted().toList())
         .flatMapCompletable(
             names -> {
               if (names.isEmpty()) return Completable.complete();
@@ -227,8 +226,7 @@ final class AttachmentAwareLoadArtifactsTool extends BaseTool {
       LlmRequest.Builder requestBuilder, ToolContext toolContext, String artifactName) {
     ArtifactLoadContext context = resolveContext(toolContext);
     if (!context.permits(artifactName)) return Completable.complete();
-    return toolContext
-        .loadArtifact(artifactName)
+    return loadScopedArtifact(toolContext, context, artifactName)
         .flatMapCompletable(
             part ->
                 Completable.fromAction(
@@ -250,19 +248,13 @@ final class AttachmentAwareLoadArtifactsTool extends BaseTool {
 
   private Map<String, Object> loadOne(
       String artifactName, ToolContext toolContext, ArtifactLoadContext context) {
-    return loadOne(
-        artifactName,
-        toolContext,
-        context.allowedMimeTypes().isEmpty() ? DEFAULT_MIME_TYPES : context.allowedMimeTypes());
-  }
-
-  private Map<String, Object> loadOne(
-      String artifactName, ToolContext toolContext, Set<String> allowedMimeTypes) {
+    Set<String> allowedMimeTypes = context.allowedMimeTypes().isEmpty()
+        ? DEFAULT_MIME_TYPES : context.allowedMimeTypes();
     if (toolContext == null) {
       return result(artifactName, STATUS_LOAD_FAILED, "Unable to read artifact bytes");
     }
     try {
-      Part part = toolContext.loadArtifact(artifactName).blockingGet();
+      Part part = loadScopedArtifact(toolContext, context, artifactName).blockingGet();
       if (part == null)
         return result(artifactName, STATUS_NOT_FOUND, "Artifact not found in store");
       Optional<Blob> inlineData = part.inlineData();
@@ -287,6 +279,24 @@ final class AttachmentAwareLoadArtifactsTool extends BaseTool {
       logger.warn("Unable to load artifact '{}': {}", artifactName, e.getMessage());
       return result(artifactName, STATUS_LOAD_FAILED, "Unable to read artifact bytes");
     }
+  }
+
+  private Maybe<Part> loadScopedArtifact(
+      ToolContext toolContext, ArtifactLoadContext context, String artifactName) {
+    if (toolContext == null || context.artifactOwnerId() == null
+        || context.artifactOwnerId().isBlank() || !context.permits(artifactName)) {
+      return Maybe.error(new IllegalStateException("Invalid trusted attachment scope"));
+    }
+    var invocation = toolContext.invocationContext();
+    if (invocation == null || invocation.artifactService() == null || invocation.session() == null
+        || !Objects.equals(context.appName(), invocation.appName())
+        || !Objects.equals(context.sessionId(), invocation.session().id())
+        || context.appName() == null || context.appName().isBlank()
+        || context.sessionId() == null || context.sessionId().isBlank()) {
+      return Maybe.error(new IllegalStateException("Attachment scope does not match invocation"));
+    }
+    return invocation.artifactService().loadArtifact(
+        context.appName(), context.artifactOwnerId(), context.sessionId(), artifactName);
   }
 
   private ArtifactLoadContext resolveContext(ToolContext toolContext) {

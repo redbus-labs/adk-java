@@ -16,20 +16,26 @@
 package com.google.adk.models;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
 
 import com.google.adk.models.errors.LlmHttpException;
 import com.google.genai.types.Content;
+import com.google.genai.types.Blob;
+import com.google.genai.types.FunctionCall;
+import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.Part;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicReference;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 import software.amazon.awssdk.core.document.Document;
+import software.amazon.awssdk.core.SdkBytes;
 import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.bedrockruntime.BedrockRuntimeAsyncClient;
@@ -55,6 +61,206 @@ import software.amazon.awssdk.services.bedrockruntime.model.conversestreamoutput
 
 @RunWith(JUnit4.class)
 public final class BedrockBaseLMTest {
+
+  private static Part call(String id, String name) {
+    FunctionCall.Builder builder = FunctionCall.builder().name(name).args(Map.of());
+    if (id != null) builder.id(id);
+    return Part.builder().functionCall(builder.build()).build();
+  }
+
+  private static Part result(String id, String name) {
+    FunctionResponse.Builder builder = FunctionResponse.builder().name(name).response(Map.of("ok", true));
+    if (id != null) builder.id(id);
+    return Part.builder().functionResponse(builder.build()).build();
+  }
+
+  private static Content turn(String role, Part... parts) {
+    return Content.builder().role(role).parts(parts).build();
+  }
+
+  @Test
+  public void repeatedToolCalls_useResponseIdsEvenOutOfOrder() {
+    Content calls = turn("model", call("call_1", "lookup"), call("call_2", "lookup"));
+    Content results = turn("user", result("call_2", "lookup"), result("call_1", "lookup"));
+    JSONArray messages = BedrockBaseLM.buildMessagesFromContents(List.of(calls, results));
+    JSONArray blocks = messages.getJSONObject(1).getJSONArray("content");
+    assertThat(blocks.getJSONObject(0).getJSONObject("toolResult").getString("toolUseId")).isEqualTo("call_2");
+    assertThat(blocks.getJSONObject(1).getJSONObject("toolResult").getString("toolUseId")).isEqualTo("call_1");
+  }
+
+  @Test
+  public void missingResponseId_withRepeatedName_failsRatherThanGuessing() {
+    Content calls = turn("model", call("call_1", "lookup"), call("call_2", "lookup"));
+    Content results = turn("user", result(null, "lookup"));
+    assertThrows(IllegalArgumentException.class,
+        () -> BedrockBaseLM.buildMessagesFromContents(List.of(calls, results)));
+  }
+
+  @Test
+  public void toolCalls_matchMissingAndInvalidIdsAndAvoidReservedIds() {
+    List<Content> history = List.of(
+        turn("model", call(null, "first"), call("invalid/id", "second"), call("bedrock_tool_0", "third")),
+        turn("user", result("invalid/id", "second"), result(null, "first"), result("bedrock_tool_0", "third")));
+    JSONArray messages = BedrockBaseLM.buildMessagesFromContents(history);
+    JSONArray calls = messages.getJSONObject(0).getJSONArray("content");
+    JSONArray results = messages.getJSONObject(1).getJSONArray("content");
+    assertThat(calls.getJSONObject(0).getJSONObject("toolUse").getString("toolUseId")).isEqualTo("bedrock_tool_1");
+    assertThat(calls.getJSONObject(1).getJSONObject("toolUse").getString("toolUseId")).isEqualTo("bedrock_tool_2");
+    assertThat(results.getJSONObject(0).getJSONObject("toolResult").getString("toolUseId")).isEqualTo("bedrock_tool_2");
+    assertThat(results.getJSONObject(1).getJSONObject("toolResult").getString("toolUseId")).isEqualTo("bedrock_tool_1");
+    assertThat(results.getJSONObject(2).getJSONObject("toolResult").getString("toolUseId")).isEqualTo("bedrock_tool_0");
+  }
+
+  @Test
+  public void toolCalls_repeatedTurnsAndDifferentNamesRemainDistinct() {
+    List<Content> history = List.of(
+        turn("model", call("a", "lookup"), call("b", "other")),
+        turn("user", result("b", "other"), result("a", "lookup")),
+        turn("model", call("c", "lookup")), turn("user", result("c", "lookup")));
+    JSONArray messages = BedrockBaseLM.buildMessagesFromContents(history);
+    assertThat(messages.getJSONObject(3).getJSONArray("content").getJSONObject(0)
+        .getJSONObject("toolResult").getString("toolUseId")).isEqualTo("c");
+  }
+
+  @Test
+  public void invalidToolHistories_failClearly() {
+    List<List<Content>> invalid = List.of(
+        List.of(turn("user", result("missing", "lookup"))),
+        List.of(turn("model", call("a", "lookup")), turn("user", result("a", "wrong"))),
+        List.of(turn("model", call("a", "lookup"), call("a", "lookup"))),
+        List.of(turn("model", call("a", "lookup")), turn("user", result("a", "lookup"), result("a", "lookup"))),
+        List.of(turn("model", call(null, "lookup"), call(null, "lookup")), turn("user", result(null, "lookup"))));
+    for (List<Content> history : invalid) {
+      assertThrows(IllegalArgumentException.class, () -> BedrockBaseLM.buildMessagesFromContents(history));
+    }
+  }
+
+  @Test
+  public void toolHistoryAndAttachment_surviveJsonAndSdkConversion() {
+    byte[] image = {4, 5, 6};
+    List<Content> history = List.of(turn("model", call("a", "lookup"), call("b", "lookup")),
+        turn("user", result("b", "lookup"), result("a", "lookup"), Part.fromBytes(image, "image/webp")));
+    JSONArray messages = BedrockBaseLM.buildMessagesFromContents(history);
+    JSONObject payload = BedrockBaseLM.buildConversePayload(new JSONArray(), messages, null);
+    assertThat(payload.getJSONArray("messages").getJSONObject(1).getJSONArray("content").getJSONObject(0)
+        .getJSONObject("toolResult").getString("toolUseId")).isEqualTo("b");
+    ConverseRequest request = BedrockBaseLM.buildSdkConverseRequest("model", new JSONArray(), messages, null);
+    assertThat(request.messages().get(1).content().get(1).toolResult().toolUseId()).isEqualTo("a");
+    assertThat(request.messages().get(1).content().get(2).image().source().bytes().asByteArray()).isEqualTo(image);
+  }
+
+  @Test
+  public void attachments_preservedInJsonAndSdkRequest() {
+    byte[] bytes = {1, 2, 3, 4};
+    Content content = Content.builder().role("user").parts(
+        Part.fromText("Describe"), Part.fromBytes(bytes, "image/jpeg"),
+        Part.fromBytes(bytes, "image/png"), Part.fromBytes(bytes, "image/webp"),
+        Part.fromBytes(bytes, "application/pdf")).build();
+    JSONArray messages = BedrockBaseLM.buildMessagesFromContents(List.of(content));
+    JSONArray blocks = messages.getJSONObject(0).getJSONArray("content");
+    JSONObject bearerPayload = BedrockBaseLM.buildConversePayload(new JSONArray(), messages, null);
+    assertThat(bearerPayload.getJSONArray("messages").getJSONObject(0).getJSONArray("content")
+        .getJSONObject(3).getJSONObject("image").getJSONObject("source").getString("bytes"))
+        .isEqualTo(java.util.Base64.getEncoder().encodeToString(bytes));
+    assertThat(blocks.length()).isEqualTo(5);
+    for (int i = 1; i <= 3; i++) {
+      JSONObject image = blocks.getJSONObject(i).getJSONObject("image");
+      assertThat(image.getString("format")).isEqualTo(List.of("jpeg", "png", "webp").get(i - 1));
+      assertThat(java.util.Base64.getDecoder().decode(image.getJSONObject("source").getString("bytes")))
+          .isEqualTo(bytes);
+    }
+    assertThat(blocks.getJSONObject(4).getJSONObject("document").getString("format")).isEqualTo("pdf");
+    ConverseRequest request = BedrockBaseLM.buildSdkConverseRequest("model", new JSONArray(), messages, null);
+    assertThat(request.messages().get(0).content().get(3).image().source().bytes().asByteArray()).isEqualTo(bytes);
+    assertThat(request.messages().get(0).content().get(4).document().source().bytes().asByteArray()).isEqualTo(bytes);
+  }
+
+  @Test
+  public void pdfOnly_addsTextAndRejectsUnsupportedAndEmptyData() {
+    Content pdf = Content.fromParts(Part.fromBytes(new byte[] {1}, "application/pdf"));
+    JSONArray blocks = BedrockBaseLM.buildMessagesFromContents(List.of(pdf)).getJSONObject(0).getJSONArray("content");
+    assertThat(blocks.toString()).contains("document");
+    assertThat(blocks.toString()).contains("text");
+    Content unknown = Content.fromParts(Part.fromBytes(new byte[] {1}, "image/tiff"));
+    assertThrows(IllegalArgumentException.class, () -> BedrockBaseLM.buildMessagesFromContents(List.of(unknown)));
+    Content empty = Content.fromParts(Part.fromBytes(new byte[0], "image/png"));
+    assertThrows(IllegalArgumentException.class, () -> BedrockBaseLM.buildMessagesFromContents(List.of(empty)));
+    Content missingMime = Content.fromParts(Part.builder().inlineData(Blob.builder().data(new byte[] {1}).build()).build());
+    assertThrows(IllegalArgumentException.class, () -> BedrockBaseLM.buildMessagesFromContents(List.of(missingMime)));
+    Content assistant = Content.builder().role("model").parts(Part.fromBytes(new byte[] {1}, "image/png")).build();
+    assertThrows(IllegalArgumentException.class, () -> BedrockBaseLM.buildMessagesFromContents(List.of(assistant)));
+  }
+
+  @Test
+  public void converseMediaTypes_preserveInlineBytesAndS3References() {
+    Map<String, String> types = Map.ofEntries(
+        Map.entry("image/jpeg", "image:jpeg"), Map.entry("image/png", "image:png"),
+        Map.entry("image/webp", "image:webp"), Map.entry("image/gif", "image:gif"),
+        Map.entry("application/pdf", "document:pdf"),
+        Map.entry("text/csv", "document:csv"),
+        Map.entry("application/msword", "document:doc"),
+        Map.entry("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "document:docx"),
+        Map.entry("application/vnd.ms-excel", "document:xls"),
+        Map.entry("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "document:xlsx"),
+        Map.entry("text/html", "document:html"), Map.entry("text/plain", "document:txt"),
+        Map.entry("text/markdown", "document:md"), Map.entry("video/mp4", "video:mp4"),
+        Map.entry("video/x-matroska", "video:mkv"), Map.entry("video/quicktime", "video:mov"),
+        Map.entry("video/webm", "video:webm"), Map.entry("video/x-flv", "video:flv"),
+        Map.entry("video/mpeg", "video:mpeg"), Map.entry("video/mpg", "video:mpg"),
+        Map.entry("video/x-ms-wmv", "video:wmv"), Map.entry("video/3gpp", "video:three_gp"),
+        Map.entry("audio/mp3", "audio:mp3"), Map.entry("audio/opus", "audio:opus"),
+        Map.entry("audio/wav", "audio:wav"), Map.entry("audio/aac", "audio:aac"),
+        Map.entry("audio/flac", "audio:flac"), Map.entry("audio/mp4", "audio:mp4"),
+        Map.entry("audio/ogg", "audio:ogg"), Map.entry("audio/mkv", "audio:mkv"),
+        Map.entry("audio/mka", "audio:mka"), Map.entry("audio/x-aac", "audio:x-aac"),
+        Map.entry("audio/m4a", "audio:m4a"), Map.entry("audio/mpeg", "audio:mpeg"),
+        Map.entry("audio/mpga", "audio:mpga"), Map.entry("audio/pcm", "audio:pcm"),
+        Map.entry("audio/webm", "audio:webm"));
+    byte[] data = {1, 2, 3};
+    for (var entry : types.entrySet()) {
+      String[] expected = entry.getValue().split(":");
+      for (Part part : List.of(Part.fromBytes(data, entry.getKey() + "; charset=UTF-8"),
+          Part.fromUri("s3://example-bucket/object", entry.getKey()))) {
+        JSONArray messages = BedrockBaseLM.buildMessagesFromContents(List.of(Content.fromParts(part)));
+        JSONObject block = messages.getJSONObject(0).getJSONArray("content").getJSONObject(0)
+            .getJSONObject(expected[0]);
+        assertThat(block.getString("format")).isEqualTo(expected[1]);
+        ConverseRequest request = BedrockBaseLM.buildSdkConverseRequest("model", new JSONArray(), messages, null);
+        ContentBlock sdk = request.messages().get(0).content().get(0);
+        SdkBytes sdkBytes = switch (expected[0]) {
+          case "image" -> sdk.image().source().bytes();
+          case "document" -> sdk.document().source().bytes();
+          case "video" -> sdk.video().source().bytes();
+          case "audio" -> sdk.audio().source().bytes();
+          default -> throw new AssertionError(expected[0]);
+        };
+        var sdkLocation = switch (expected[0]) {
+          case "image" -> sdk.image().source().s3Location();
+          case "document" -> sdk.document().source().s3Location();
+          case "video" -> sdk.video().source().s3Location();
+          case "audio" -> sdk.audio().source().s3Location();
+          default -> throw new AssertionError(expected[0]);
+        };
+        JSONObject source = block.getJSONObject("source");
+        if (source.has("bytes")) {
+          assertThat(java.util.Base64.getDecoder().decode(source.getString("bytes"))).isEqualTo(data);
+          assertThat(sdkBytes.asByteArray()).isEqualTo(data);
+        } else {
+          assertThat(source.getJSONObject("s3Location").getString("uri")).isEqualTo("s3://example-bucket/object");
+          assertThat(sdkLocation.uri()).isEqualTo("s3://example-bucket/object");
+        }
+        assertThat(sdk.toString()).contains(expected[1]);
+      }
+    }
+  }
+
+  @Test
+  public void fileData_rejectsUnsupportedOrMalformedReferences() {
+    for (String uri : List.of("https://example.com/image.png", "gs://bucket/file", "s3://bucket", "file:///tmp/a", "s3://bucket/key?secret=1")) {
+      Content content = Content.fromParts(Part.fromUri(uri, "image/png"));
+      assertThrows(IllegalArgumentException.class, () -> BedrockBaseLM.buildMessagesFromContents(List.of(content)));
+    }
+  }
 
   @Test
   public void getBearerToken_prefersExistingCompatibilityOrder() {
@@ -201,11 +407,13 @@ public final class BedrockBaseLMTest {
 
   @Test
   public void awsSdkStreamingResponse_emitsTextToolCallAndUsage() {
+    AtomicReference<ConverseStreamRequest> capturedRequest = new AtomicReference<>();
     BedrockRuntimeAsyncClient client =
         new BedrockRuntimeAsyncClient() {
           @Override
           public CompletableFuture<Void> converseStream(
               ConverseStreamRequest request, ConverseStreamResponseHandler handler) {
+            capturedRequest.set(request);
             List<ConverseStreamOutput> events =
                 List.of(
                     DefaultContentBlockDelta.builder()
@@ -281,18 +489,23 @@ public final class BedrockBaseLMTest {
             .createAwsSdkStreamingResponse(
                 "model-id",
                 new JSONArray(),
-                new JSONArray()
-                    .put(
-                        new JSONObject()
-                            .put("role", "user")
-                            .put(
-                                "content",
-                                new JSONArray().put(new JSONObject().put("text", "hi")))),
+                BedrockBaseLM.buildMessagesFromContents(List.of(
+                    Content.builder().role("user")
+                        .parts(Part.fromText("hi"), Part.fromBytes(new byte[] {7, 8}, "image/webp"),
+                            Part.fromUri("s3://example-bucket/audio.wav", "audio/wav"))
+                        .build(), turn("model", call("first", "lookup"), call("second", "lookup")),
+                    turn("user", result("second", "lookup"), result("first", "lookup")))),
                 null)
             .toList()
             .blockingGet();
 
     assertThat(responses).hasSize(2);
+    assertThat(capturedRequest.get().messages().get(0).content().get(1)
+        .image().source().bytes().asByteArray()).isEqualTo(new byte[] {7, 8});
+    assertThat(capturedRequest.get().messages().get(0).content().get(2)
+        .audio().source().s3Location().uri()).isEqualTo("s3://example-bucket/audio.wav");
+    assertThat(capturedRequest.get().messages().get(2).content().get(0)
+        .toolResult().toolUseId()).isEqualTo("second");
     assertThat(responses.get(0).partial()).hasValue(true);
     List<Part> finalParts = responses.get(1).content().get().parts().get();
     assertThat(finalParts).hasSize(2);
@@ -390,7 +603,7 @@ public final class BedrockBaseLMTest {
     Content adkContent = Content.builder().role("model").parts(parts).build();
 
     JSONObject requestMessage =
-        BedrockBaseLM.contentToBedrockMessage(adkContent, List.of(adkContent), 0);
+        BedrockBaseLM.contentToBedrockMessage(adkContent, new BedrockBaseLM.ToolCallIds(List.of(adkContent)));
 
     JSONObject roundTrippedReasoning =
         requestMessage.getJSONArray("content").getJSONObject(0).getJSONObject("reasoningContent");
@@ -415,7 +628,7 @@ public final class BedrockBaseLMTest {
     Content userContent = Content.builder().role("user").parts(parts).build();
 
     JSONObject requestMessage =
-        BedrockBaseLM.contentToBedrockMessage(userContent, List.of(userContent), 0);
+        BedrockBaseLM.contentToBedrockMessage(userContent, new BedrockBaseLM.ToolCallIds(List.of(userContent)));
 
     assertThat(requestMessage.getString("role")).isEqualTo("user");
     assertThat(requestMessage.toString()).doesNotContain("reasoningContent");

@@ -2,10 +2,10 @@ package com.google.adk.attachments.adk;
 
 import java.util.Set;
 
-/** Trusted application context used to scope a generic artifact load operation. */
+/** Trusted application-supplied artifact scope; the model must not choose these values. */
 public record ArtifactLoadContext(
     String appName,
-    String clientId,
+    String artifactOwnerId,
     String sessionId,
     String attachmentSetId,
     Set<String> allowedArtifactNames,
@@ -16,7 +16,7 @@ public record ArtifactLoadContext(
   /** Backward-compatible constructor for contexts without deterministic preloading. */
   public ArtifactLoadContext(
       String appName,
-      String clientId,
+      String artifactOwnerId,
       String sessionId,
       String attachmentSetId,
       Set<String> allowedArtifactNames,
@@ -24,7 +24,7 @@ public record ArtifactLoadContext(
       boolean allowReload) {
     this(
         appName,
-        clientId,
+        artifactOwnerId,
         sessionId,
         attachmentSetId,
         allowedArtifactNames,

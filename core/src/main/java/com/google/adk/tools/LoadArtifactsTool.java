@@ -82,7 +82,7 @@ public final class LoadArtifactsTool extends BaseTool {
     this.attachmentAwareTool = null;
   }
 
-  /** Creates the attachment-aware variant with trusted application-supplied context. */
+  /** Creates the attachment-aware variant using a trusted, application-verified owner and manifest. */
   public LoadArtifactsTool(
       com.google.adk.attachments.adk.ArtifactLoadContextProvider contextProvider) {
     this(

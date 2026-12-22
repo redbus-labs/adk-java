@@ -49,6 +49,7 @@ class BedrockBearerStreamingTest {
   private String previousRegion;
   private final AtomicReference<String> authorization = new AtomicReference<>();
   private final AtomicReference<String> path = new AtomicReference<>();
+  private final AtomicReference<String> requestBody = new AtomicReference<>();
   private final AtomicInteger calls = new AtomicInteger();
 
   @BeforeEach
@@ -62,7 +63,7 @@ class BedrockBearerStreamingTest {
           calls.incrementAndGet();
           authorization.set(exchange.getRequestHeaders().getFirst("Authorization"));
           path.set(exchange.getRequestURI().getPath());
-          exchange.getRequestBody().readAllBytes();
+          requestBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
           exchange
               .getResponseHeaders()
               .set(
@@ -207,7 +208,12 @@ class BedrockBearerStreamingTest {
                 "{\"contentBlockIndex\":0,\"delta\":{\"text\":\"fallback succeeded\"}}"),
             event("messageStop", "{\"stopReason\":\"end_turn\"}"));
 
-    List<LlmResponse> responses = collect(new FailoverLlm(primary, model()));
+    LlmRequest imageRequest = LlmRequest.builder().model("regression-model")
+        .contents(List.of(Content.builder().role("user")
+            .parts(Part.fromText("describe"), Part.fromBytes(new byte[] {7, 8, 9}, "image/webp"))
+            .build())).build();
+    List<LlmResponse> responses = new FailoverLlm(primary, model())
+        .generateContent(imageRequest, true).timeout(10, TimeUnit.SECONDS).toList().blockingGet();
     LlmResponse last = responses.get(responses.size() - 1);
     assertThat(last.content().orElseThrow().parts().orElseThrow().get(0).text())
         .hasValue("fallback succeeded");
@@ -215,6 +221,12 @@ class BedrockBearerStreamingTest {
     assertThat(last.partial()).hasValue(false);
     assertThat(primaryCalls.get()).isEqualTo(1);
     assertThat(calls.get()).isEqualTo(1);
+    var body = new org.json.JSONObject(requestBody.get());
+    var image = body.getJSONArray("messages").getJSONObject(0).getJSONArray("content")
+        .getJSONObject(1).getJSONObject("image");
+    assertThat(image.getString("format")).isEqualTo("webp");
+    assertThat(java.util.Base64.getDecoder().decode(image.getJSONObject("source").getString("bytes")))
+        .isEqualTo(new byte[] {7, 8, 9});
   }
 
   @Test
