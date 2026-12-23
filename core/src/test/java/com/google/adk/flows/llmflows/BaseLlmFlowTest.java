@@ -127,6 +127,15 @@ public final class BaseLlmFlowTest {
 
   @Test
   public void run_passesInvocationIdentityToContextAwareModel() {
+    assertInvocationContextReachesModel(RunConfig.StreamingMode.NONE);
+  }
+
+  @Test
+  public void run_ssePassesInvocationIdentityToContextAwareModel() {
+    assertInvocationContextReachesModel(RunConfig.StreamingMode.SSE);
+  }
+
+  private void assertInvocationContextReachesModel(RunConfig.StreamingMode streamingMode) {
     AtomicReference<InvocationContext> receivedContext = new AtomicReference<>();
     Content reply = Content.fromParts(Part.fromText("context-aware reply"));
     BaseLlm llm =
@@ -140,6 +149,7 @@ public final class BaseLlmFlowTest {
           public Flowable<LlmResponse> generateContent(
               LlmRequest request, boolean stream, InvocationContext context) {
             receivedContext.set(context);
+            assertThat(stream).isEqualTo(streamingMode == RunConfig.StreamingMode.SSE);
             return Flowable.just(createLlmResponse(reply));
           }
 
@@ -148,7 +158,9 @@ public final class BaseLlmFlowTest {
             throw new UnsupportedOperationException();
           }
         };
-    InvocationContext context = createInvocationContext(createTestAgent(llm));
+    InvocationContext context =
+        createInvocationContext(
+            createTestAgent(llm), RunConfig.builder().setStreamingMode(streamingMode).build());
 
     List<Event> events = createBaseLlmFlowWithoutProcessors().run(context).toList().blockingGet();
 

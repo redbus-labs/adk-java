@@ -327,7 +327,8 @@ public abstract class BaseLlmFlow implements BaseFlow {
                             return Flowable.defer(() ->
                                     llm.generateContent(
                                         finalLlmRequest,
-                                        context.runConfig().streamingMode() == StreamingMode.SSE))
+                                        context.runConfig().streamingMode() == StreamingMode.SSE,
+                                        context))
                                 .compose(
                                     Tracing.traceGenerateContent(
                                         callLlmContext,
